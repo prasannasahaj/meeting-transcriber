@@ -46,6 +46,7 @@ def parse_args():
     parser.add_argument("--model", type=str, default=WHISPER_MODEL, help="Whisper model to use")
     parser.add_argument("--energy-threshold", type=float, default=ENERGY_THRESHOLD, help="VAD energy threshold")
     parser.add_argument("--no-diarize", action="store_true", help="Disable speaker diarization")
+    parser.add_argument("--no-save-audio", action="store_true", help="Don't save raw audio for post-processing")
     return parser.parse_args()
 
 
@@ -197,7 +198,16 @@ def main():
         display.status(f"Reading from file: {args.input_file}")
         input_file = load_wav_as_pcm(args.input_file)
 
-    audio_buffer = AudioBuffer(input_file=input_file, shutdown_event=shutdown_event)
+    # Determine audio save path (alongside transcript)
+    audio_save_path = None
+    if not args.no_save_audio and args.output:
+        audio_save_path = os.path.join(os.path.dirname(args.output), "audio.wav")
+
+    audio_buffer = AudioBuffer(
+        input_file=input_file,
+        shutdown_event=shutdown_event,
+        save_audio_path=audio_save_path,
+    )
     audio_buffer.start_reader()
 
     # Load the diarization model
@@ -337,15 +347,33 @@ def main():
             os.unlink(wav_path)
 
     display.close()
+    audio_buffer.close()
 
     # Print summary info
     if args.output:
-        print(f"\nTranscript saved to: {args.output}", file=sys.stderr)
+        print(f"\nLive transcript saved to: {args.output}", file=sys.stderr)
+
+    if audio_save_path and os.path.exists(audio_save_path):
+        size_mb = os.path.getsize(audio_save_path) / (1024 * 1024)
+        print(f"Audio saved to: {audio_save_path} ({size_mb:.1f} MB)", file=sys.stderr)
+
+        transcript_dir = os.path.dirname(args.output)
+        final_path = os.path.join(transcript_dir, "transcript_final.md")
+        script_dir = os.path.dirname(os.path.abspath(__file__))
         print(
-            f"\nTo generate a summary, run: claude\n"
-            f"Then ask: Please summarize the transcript at {args.output}",
+            f"\nTo generate an improved transcript with better speaker identification, run:\n"
+            f"  uv run --project {script_dir} python {script_dir}/post_process.py \\\n"
+            f"    --audio {audio_save_path} \\\n"
+            f"    --output {final_path} \\\n"
+            f"    --meeting-name \"{args.meeting_name}\"",
             file=sys.stderr,
         )
+
+    print(
+        f"\nTo generate a summary, run: claude\n"
+        f"Then ask: Please summarize the transcript",
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":

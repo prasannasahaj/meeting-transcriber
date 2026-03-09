@@ -12,18 +12,28 @@ class AudioBuffer:
 
     The reader thread continuously reads from stdin and appends to the buffer.
     The main thread pops chunks for transcription, retaining overlap for continuity.
+    Optionally saves all incoming audio to a WAV file for post-processing.
     """
 
-    def __init__(self, input_file=None, shutdown_event=None):
+    def __init__(self, input_file=None, shutdown_event=None, save_audio_path=None):
         self._lock = threading.Lock()
         self._buffer = bytearray()
         self._input_file = input_file
         self._shutdown_event = shutdown_event or threading.Event()
         self._eof = threading.Event()
         self._reader_thread = None
+        self._save_path = save_audio_path
+        self._audio_file = None
+        self._total_samples = 0
 
     def start_reader(self):
         """Start the background reader thread."""
+        if self._save_path:
+            import wave as _wave
+            self._audio_file = _wave.open(self._save_path, "wb")
+            self._audio_file.setnchannels(1)
+            self._audio_file.setsampwidth(2)  # 16-bit WAV
+            self._audio_file.setframerate(SAMPLE_RATE)
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
         self._reader_thread.start()
 
@@ -45,12 +55,33 @@ class AudioBuffer:
                     if not self._shutdown_event.is_set():
                         self._shutdown_event.set()
                     break
+                # Save raw audio to WAV file if enabled
+                if self._audio_file:
+                    samples = np.frombuffer(data, dtype=np.float32)
+                    int16 = (samples * 32767).clip(-32768, 32767).astype(np.int16)
+                    self._audio_file.writeframes(int16.tobytes())
+                    self._total_samples += len(samples)
+
                 with self._lock:
                     self._buffer.extend(data)
         except Exception:
             self._eof.set()
             if not self._shutdown_event.is_set():
                 self._shutdown_event.set()
+        finally:
+            self._close_audio_file()
+
+    def _close_audio_file(self):
+        if self._audio_file:
+            try:
+                self._audio_file.close()
+            except Exception:
+                pass
+            self._audio_file = None
+
+    def close(self):
+        """Close the audio save file."""
+        self._close_audio_file()
 
     def available_samples(self) -> int:
         """Number of complete Float32 samples available."""
