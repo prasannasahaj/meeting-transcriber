@@ -194,12 +194,47 @@ def align_speakers(transcription: list, diarization: list) -> list:
     return aligned
 
 
-def write_transcript(segments: list, output_path: str, meeting_name: str, audio_duration: float):
-    """Write the final transcript as markdown.
+def group_into_paragraphs(aligned: list, pause_threshold: float = 15.0) -> list:
+    """Group aligned segments into readable paragraphs.
 
-    Each sentence gets its own line with a timestamp. Speaker labels are shown
-    on every line, with an extra blank line inserted when the speaker changes
-    for visual separation.
+    Consecutive segments from the same speaker are merged into a single
+    paragraph. A new paragraph starts when:
+      - The speaker changes
+      - There's a pause longer than pause_threshold seconds
+
+    Returns list of (start_time, speaker_id, combined_text) tuples.
+    """
+    if not aligned:
+        return []
+
+    paragraphs = []
+    current_start, _, current_speaker, current_text = aligned[0]
+    prev_end = aligned[0][1]
+
+    for start, end, speaker, text in aligned[1:]:
+        pause = start - prev_end
+        if speaker != current_speaker or pause > pause_threshold:
+            # Emit current paragraph, start new one
+            paragraphs.append((current_start, current_speaker, current_text))
+            current_start = start
+            current_speaker = speaker
+            current_text = text
+        else:
+            # Same speaker, continue paragraph
+            current_text += " " + text
+        prev_end = end
+
+    # Emit final paragraph
+    paragraphs.append((current_start, current_speaker, current_text))
+    return paragraphs
+
+
+def write_transcript(paragraphs: list, output_path: str, meeting_name: str, audio_duration: float):
+    """Write the final transcript as readable markdown.
+
+    Each paragraph is a speaker turn: one timestamp, one speaker label,
+    followed by all their sentences grouped together. Visual separation
+    between speaker turns.
     """
     from datetime import datetime
 
@@ -210,21 +245,15 @@ def write_transcript(segments: list, output_path: str, meeting_name: str, audio_
         f.write("**Post-processed:** Full-audio re-transcription with offline diarization\n\n")
         f.write("---\n\n")
 
-        prev_speaker = None
-        for start, end, speaker, text in segments:
-            # Add extra separator when speaker changes
-            if prev_speaker is not None and speaker != prev_speaker:
-                f.write("\n")
-            prev_speaker = speaker
-
+        for start, speaker, text in paragraphs:
             ts = format_timestamp(start)
             if speaker is not None:
                 label = SPEAKER_LABELS[speaker] if speaker < len(SPEAKER_LABELS) else f"Speaker {speaker + 1}"
-                f.write(f"**[{ts}] {label}:** {text}\n\n")
+                f.write(f"**[{ts}] {label}:**\n{text}\n\n")
             else:
-                f.write(f"**[{ts}]** {text}\n\n")
+                f.write(f"**[{ts}]**\n{text}\n\n")
 
-        f.write("\n---\n")
+        f.write("---\n")
 
     print(f"  Final transcript saved to: {output_path}", file=sys.stderr)
 
@@ -258,14 +287,18 @@ def main():
         print("  No speech detected in audio.", file=sys.stderr)
         return
 
-    # Step 3: Align speakers with transcription (keep individual sentences)
+    # Step 3: Align speakers with transcription
     if diarization:
         aligned = align_speakers(transcription, diarization)
     else:
         aligned = [(s, e, None, t) for s, e, t in transcription]
 
-    # Step 4: Write final transcript
-    write_transcript(aligned, args.output, args.meeting_name, duration)
+    # Step 4: Group into readable paragraphs (by speaker turns)
+    paragraphs = group_into_paragraphs(aligned)
+    print(f"  Grouped into {len(paragraphs)} speaker turns", file=sys.stderr)
+
+    # Step 5: Write final transcript
+    write_transcript(paragraphs, args.output, args.meeting_name, duration)
 
     print(f"\nPost-processing complete.", file=sys.stderr)
     print(f"To generate a summary, run: claude", file=sys.stderr)
