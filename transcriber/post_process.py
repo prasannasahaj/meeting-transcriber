@@ -39,7 +39,11 @@ def format_timestamp(seconds: float) -> str:
 
 
 def run_diarization(audio_path: str) -> list:
-    """Run offline diarization on the full audio file.
+    """Run diarization on the full audio file using streaming to avoid OOM.
+
+    Uses generate_stream() with 30-second chunks instead of generate() on the
+    full file. This keeps Metal GPU memory usage bounded while still providing
+    better accuracy than the live 10-second streaming (larger context window).
 
     Returns a list of (start, end, speaker_id) tuples sorted by start time.
     """
@@ -48,16 +52,21 @@ def run_diarization(audio_path: str) -> list:
 
     model = load(DIARIZATION_MODEL)
 
-    print("  Running diarization on full audio...", file=sys.stderr)
-    result = model.generate(
+    print("  Running diarization (chunked streaming)...", file=sys.stderr)
+    segments = []
+    chunk_count = 0
+    for result in model.generate_stream(
         audio_path,
+        chunk_duration=30.0,
         sample_rate=SAMPLE_RATE,
         threshold=DIARIZATION_THRESHOLD,
-        min_duration=0.5,
-        merge_gap=0.3,
-    )
+    ):
+        for seg in result.segments:
+            segments.append((seg.start, seg.end, seg.speaker))
+        chunk_count += 1
+        if chunk_count % 10 == 0:
+            print(f"    Processed {chunk_count * 30}s...", file=sys.stderr)
 
-    segments = [(seg.start, seg.end, seg.speaker) for seg in result.segments]
     segments.sort(key=lambda x: x[0])
 
     num_speakers = len(set(s[2] for s in segments)) if segments else 0
