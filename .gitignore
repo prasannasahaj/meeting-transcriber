@@ -1,0 +1,25 @@
+# Swift build artifacts
+AudioCapture/.build/
+AudioCapture/.swiftpm/
+
+# Python
+transcriber/.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Audio temp files
+*.pcm
+*.wav
+/tmp/transcriber-audio.pipe
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Session notes
+NOTES.md
+scratch/
