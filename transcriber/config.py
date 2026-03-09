@@ -17,5 +17,10 @@ WHISPER_MODEL = "mlx-community/distil-whisper-large-v3"
 # VAD settings
 ENERGY_THRESHOLD = 0.01  # RMS energy threshold for speech detection
 
+# Diarization settings
+DIARIZATION_MODEL = "mlx-community/diar_streaming_sortformer_4spk-v2.1-fp16"
+DIARIZATION_THRESHOLD = 0.5  # Speaker activity threshold (0-1)
+SPEAKER_LABELS = ["Speaker 1", "Speaker 2", "Speaker 3", "Speaker 4"]
+
 # Memory monitoring
 MEMORY_WARNING_GB = 12.0

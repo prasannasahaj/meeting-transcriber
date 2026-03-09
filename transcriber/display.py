@@ -1,6 +1,16 @@
 import sys
 from datetime import datetime, timedelta
 
+from config import SPEAKER_LABELS
+
+# ANSI color codes for speaker differentiation
+SPEAKER_COLORS = [
+    "\033[36m",  # Cyan
+    "\033[33m",  # Yellow
+    "\033[32m",  # Green
+    "\033[35m",  # Magenta
+]
+
 
 class Display:
     """Handles terminal output and markdown file writing for transcriptions."""
@@ -21,17 +31,25 @@ class Display:
             self._file.write("---\n\n")
             self._file.flush()
 
-    def show(self, text: str, offset_seconds: float = 0):
-        """Display a transcription chunk with timestamp."""
+    def show(self, text: str, offset_seconds: float = 0, speaker: int | None = None):
+        """Display a transcription chunk with timestamp and optional speaker label."""
         timestamp = self._format_timestamp(offset_seconds)
 
-        # Terminal output with bold timestamp
-        print(f"{self.BOLD}[{timestamp}]{self.RESET} {text}", flush=True)
-
-        # File output in markdown
-        if self._file:
-            self._file.write(f"**[{timestamp}]** {text}\n\n")
-            self._file.flush()
+        if speaker is not None:
+            label = SPEAKER_LABELS[speaker] if speaker < len(SPEAKER_LABELS) else f"Speaker {speaker + 1}"
+            color = SPEAKER_COLORS[speaker % len(SPEAKER_COLORS)]
+            # Terminal: colored speaker label
+            print(f"{self.BOLD}[{timestamp}]{self.RESET} {color}{label}:{self.RESET} {text}", flush=True)
+            # File: markdown with speaker label
+            if self._file:
+                self._file.write(f"**[{timestamp}] {label}:** {text}\n\n")
+                self._file.flush()
+        else:
+            # No speaker — plain output
+            print(f"{self.BOLD}[{timestamp}]{self.RESET} {text}", flush=True)
+            if self._file:
+                self._file.write(f"**[{timestamp}]** {text}\n\n")
+                self._file.flush()
 
     def status(self, message: str):
         """Print a status message to stderr (doesn't go to transcript)."""

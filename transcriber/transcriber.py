@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Live meeting transcription pipeline using mlx-whisper.
+"""Live meeting transcription pipeline using mlx-whisper with speaker diarization.
 
 Reads raw PCM Float32 audio from stdin (piped from Swift AudioCapture CLI),
-transcribes in 10-second chunks with 1-second overlap, and outputs
-timestamped text to terminal and markdown file.
+transcribes in 10-second chunks with 1-second overlap, identifies speakers
+using Sortformer diarization, and outputs timestamped speaker-labeled text
+to terminal and markdown file.
 """
 
 import argparse
@@ -34,6 +35,7 @@ from config import (
 from audio_reader import AudioBuffer
 from vad import has_speech
 from display import Display
+from diarizer import Diarizer
 
 
 def parse_args():
@@ -43,6 +45,7 @@ def parse_args():
     parser.add_argument("--input-file", type=str, default=None, help="Read from WAV file instead of stdin (test mode)")
     parser.add_argument("--model", type=str, default=WHISPER_MODEL, help="Whisper model to use")
     parser.add_argument("--energy-threshold", type=float, default=ENERGY_THRESHOLD, help="VAD energy threshold")
+    parser.add_argument("--no-diarize", action="store_true", help="Disable speaker diarization")
     return parser.parse_args()
 
 
@@ -197,8 +200,21 @@ def main():
     audio_buffer = AudioBuffer(input_file=input_file, shutdown_event=shutdown_event)
     audio_buffer.start_reader()
 
+    # Load the diarization model
+    diarizer = None
+    if not args.no_diarize:
+        display.status("Loading diarization model...")
+        diarizer = Diarizer()
+        try:
+            diarizer.load()
+            display.status("Diarization model loaded.")
+        except Exception as e:
+            display.status(f"Diarization model failed to load: {e}")
+            display.status("Continuing without speaker identification.")
+            diarizer = None
+
     # Load the whisper model
-    display.status(f"Loading model: {args.model}")
+    display.status(f"Loading whisper model: {args.model}")
     import mlx_whisper
 
     # Warm up the model with a tiny silent audio
@@ -209,7 +225,7 @@ def main():
         pass
     finally:
         os.unlink(warmup_path)
-    display.status("Model loaded. Listening...")
+    display.status("Models loaded. Listening...")
 
     # Main transcription loop
     dedup = Deduplicator()
@@ -233,6 +249,14 @@ def main():
         # Calculate timestamp offset
         offset_seconds = chunk_index * (CHUNK_DURATION - 1)  # account for overlap
 
+        # Speaker diarization
+        speaker = None
+        if diarizer is not None:
+            try:
+                speaker = diarizer.process_chunk(chunk, sample_rate=SAMPLE_RATE)
+            except Exception as e:
+                display.status(f"Diarization error: {e}")
+
         # Write to temp WAV and transcribe
         wav_path = samples_to_wav_tempfile(chunk)
         try:
@@ -252,7 +276,7 @@ def main():
             # Deduplicate overlap
             deduped = dedup.deduplicate(text)
             if deduped:
-                display.show(deduped, offset_seconds=offset_seconds)
+                display.show(deduped, offset_seconds=offset_seconds, speaker=speaker)
 
         chunk_index += 1
 
@@ -265,6 +289,14 @@ def main():
     remaining = audio_buffer.pop_remaining()
     if remaining is not None and has_speech(remaining, threshold=args.energy_threshold):
         offset_seconds = chunk_index * (CHUNK_DURATION - 1)
+
+        speaker = None
+        if diarizer is not None:
+            try:
+                speaker = diarizer.process_chunk(remaining, sample_rate=SAMPLE_RATE)
+            except Exception:
+                pass
+
         wav_path = samples_to_wav_tempfile(remaining)
         try:
             result = mlx_whisper.transcribe(
@@ -276,7 +308,7 @@ def main():
             if text:
                 deduped = dedup.deduplicate(text)
                 if deduped:
-                    display.show(deduped, offset_seconds=offset_seconds)
+                    display.show(deduped, offset_seconds=offset_seconds, speaker=speaker)
         except Exception as e:
             display.status(f"Final transcription error: {e}")
         finally:
