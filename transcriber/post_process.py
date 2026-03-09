@@ -75,28 +75,98 @@ def run_diarization(audio_path: str) -> list:
 
 
 def run_transcription(audio_path: str, model: str) -> list:
-    """Run offline Whisper transcription on the full audio file.
+    """Run Whisper transcription in chunks to avoid OOM on long audio.
+
+    Reads the WAV file and processes it in 5-minute chunks with 10-second
+    overlap. Each chunk is written to a temp file, transcribed, and the
+    segment timestamps are adjusted to absolute positions.
 
     Returns a list of (start, end, text) tuples.
     """
+    import wave
+    import tempfile
+
     print(f"  Loading Whisper model: {model}", file=sys.stderr)
     import mlx_whisper
 
-    print("  Transcribing full audio...", file=sys.stderr)
-    result = mlx_whisper.transcribe(
-        audio_path,
-        path_or_hf_repo=model,
-        language="en",
-    )
+    # Read audio file info
+    with wave.open(audio_path, "rb") as wf:
+        n_channels = wf.getnchannels()
+        sample_width = wf.getsampwidth()
+        framerate = wf.getframerate()
+        total_frames = wf.getnframes()
 
-    segments = []
-    for seg in result.get("segments", []):
-        text = seg.get("text", "").strip()
-        if text:
-            segments.append((seg["start"], seg["end"], text))
+    total_duration = total_frames / framerate
+    chunk_duration = 300  # 5 minutes per chunk
+    overlap_duration = 10  # 10 second overlap between chunks
+    chunk_frames = int(chunk_duration * framerate)
+    overlap_frames = int(overlap_duration * framerate)
 
-    print(f"  Transcription complete: {len(segments)} segments", file=sys.stderr)
-    return segments
+    print(f"  Transcribing {int(total_duration // 60)}m {int(total_duration % 60)}s "
+          f"in {int(total_duration // chunk_duration) + 1} chunks...", file=sys.stderr)
+
+    all_segments = []
+    offset_frame = 0
+    prev_end_text = ""  # for dedup at chunk boundaries
+
+    with wave.open(audio_path, "rb") as wf:
+        while offset_frame < total_frames:
+            # Read chunk
+            wf.setpos(offset_frame)
+            frames_to_read = min(chunk_frames, total_frames - offset_frame)
+            raw_data = wf.readframes(frames_to_read)
+
+            # Write to temp WAV
+            fd, tmp_path = tempfile.mkstemp(suffix=".wav")
+            try:
+                with wave.open(tmp_path, "wb") as tmp_wf:
+                    tmp_wf.setnchannels(n_channels)
+                    tmp_wf.setsampwidth(sample_width)
+                    tmp_wf.setframerate(framerate)
+                    tmp_wf.writeframes(raw_data)
+                os.close(fd)
+
+                # Transcribe chunk
+                result = mlx_whisper.transcribe(
+                    tmp_path,
+                    path_or_hf_repo=model,
+                    language="en",
+                )
+            finally:
+                os.unlink(tmp_path)
+
+            # Adjust timestamps to absolute position and collect segments
+            chunk_offset_seconds = offset_frame / framerate
+            for seg in result.get("segments", []):
+                text = seg.get("text", "").strip()
+                if not text:
+                    continue
+
+                abs_start = chunk_offset_seconds + seg["start"]
+                abs_end = chunk_offset_seconds + seg["end"]
+
+                # Simple dedup at chunk boundary: skip if text matches end of previous chunk
+                if prev_end_text and text == prev_end_text:
+                    continue
+
+                all_segments.append((abs_start, abs_end, text))
+
+            # Track last segment text for boundary dedup
+            if result.get("segments"):
+                last_text = result["segments"][-1].get("text", "").strip()
+                prev_end_text = last_text
+            else:
+                prev_end_text = ""
+
+            processed_seconds = min((offset_frame + frames_to_read) / framerate, total_duration)
+            print(f"    Transcribed {int(processed_seconds // 60)}m {int(processed_seconds % 60)}s / "
+                  f"{int(total_duration // 60)}m {int(total_duration % 60)}s", file=sys.stderr)
+
+            # Advance by chunk minus overlap
+            offset_frame += chunk_frames - overlap_frames
+
+    print(f"  Transcription complete: {len(all_segments)} segments", file=sys.stderr)
+    return all_segments
 
 
 def align_speakers(transcription: list, diarization: list) -> list:
