@@ -5,11 +5,14 @@ A local, privacy-first meeting transcription tool for macOS. Captures system aud
 ## Features
 
 - **Live transcription** — real-time speech-to-text displayed in your terminal as the meeting happens
-- **Speaker diarization** — identifies up to 4 speakers with color-coded labels in the terminal
+- **Speaker diarization** — identifies up to 4 speakers with color-coded labels, stabilized across chunks
 - **System audio + mic capture** — records both sides of the conversation (what you hear and what you say) using ScreenCaptureKit and AVAudioEngine
 - **Sentence-level output** — each sentence appears on its own line with a precise timestamp
-- **Post-processing** — after the meeting, automatically re-processes the full audio for significantly better speaker identification and sentence boundaries
-- **Audio recording** — saves the full meeting audio as a WAV file for reference or re-processing
+- **Smart transcript cleanup** — automatically merges fragmented lines into readable speaker-turn paragraphs (instant, no models)
+- **Auto-summary** — generates meeting summary with action items using Claude Code
+- **Whisper prompt conditioning** — feeds previous context to Whisper for better continuity and accuracy
+- **Hallucination filtering** — detects and filters Whisper artifacts using pattern matching, repetition detection, and built-in thresholds
+- **Audio recording** — saves the full meeting audio as a WAV file for reference
 - **Markdown transcripts** — outputs clean, readable markdown files with timestamps and speaker labels
 - **100% local** — all processing happens on-device using Apple Silicon GPU acceleration. No data leaves your machine.
 
@@ -27,20 +30,22 @@ A local, privacy-first meeting transcription tool for macOS. Captures system aud
 ┌──────────────────────────────────────────────┐
 │            Python Pipeline (transcriber)      │
 │                                              │
-│  Audio Buffer → VAD → mlx-whisper (ASR)      │
-│                     → Sortformer (speakers)   │
-│                     → Live terminal display   │
-│                     → Markdown transcript     │
-│                     → WAV file recording      │
+│  Audio Buffer → webrtcvad → mlx-whisper (ASR)│
+│    (20s chunks)    → Sortformer (speakers)   │
+│                    → Prompt conditioning      │
+│                    → Speaker consistency      │
+│                    → Hallucination filtering  │
+│                    → Live terminal display    │
+│                    → Markdown transcript      │
+│                    → WAV file recording       │
 └─────────────────────┬────────────────────────┘
                       │ on Ctrl+C
                       ▼
 ┌──────────────────────────────────────────────┐
-│         Post-Processing (post_process.py)     │
+│   Cleanup + Summary (text only, instant)     │
 │                                              │
-│  Full-audio Whisper re-transcription         │
-│  + Full-audio Sortformer re-diarization      │
-│  → Aligned, speaker-labeled final transcript │
+│  Merge speaker turns, filter hallucinations  │
+│  → claude -p for meeting summary             │
 └──────────────────────────────────────────────┘
 ```
 
@@ -131,9 +136,11 @@ That's it. The first run will download the AI models (~1.5GB for Whisper, ~200MB
 
 2. **Ctrl+C** — stops recording, saves the live transcript
 
-3. **Post-processing** — automatically re-processes the full audio for better accuracy
+3. **Cleanup** — automatically merges fragmented lines into readable speaker-turn paragraphs (instant, no models)
 
-4. **Done** — all files saved to `~/Documents/Transcripts/<meeting-name>/`
+4. **Summary** — generates a meeting summary using `claude -p`
+
+5. **Done** — all files saved to `~/Documents/Transcripts/<meeting-name>/`
 
 ### Output Files
 
@@ -141,24 +148,13 @@ After a meeting, you'll find these files:
 
 ```
 ~/Documents/Transcripts/my-meeting/
-├── transcript.md         # Live transcript (real-time, approximate speakers)
+├── transcript.md         # Live transcript (raw, per-segment output)
+├── transcript_clean.md   # Cleaned transcript (merged speaker turns, filtered)
 ├── audio.wav             # Full meeting audio (~115 MB/hour)
-└── transcript_final.md   # Post-processed (accurate speakers, clean sentences)
+└── summary.md            # AI-generated meeting summary
 ```
 
-Use `transcript_final.md` as your primary reference — it has the best speaker identification.
-
-### Generating a Summary
-
-The transcriber doesn't generate summaries automatically (to avoid requiring API keys). Instead, use any LLM:
-
-**With Claude Code:**
-```bash
-claude
-# Then ask: "Please summarize the transcript at ~/Documents/Transcripts/my-meeting/transcript_final.md"
-```
-
-A ready-to-paste prompt template is available at `transcriber/summary_prompt.md`.
+Use `transcript_clean.md` as your primary reference — it has merged speaker turns and filtered hallucinations.
 
 ### Advanced Usage
 
@@ -171,12 +167,11 @@ A ready-to-paste prompt template is available at `transcriber/summary_prompt.md`
     --meeting-name "My Meeting"
 ```
 
-**Re-run post-processing on a saved audio file:**
+**Re-run transcript cleanup:**
 ```bash
-uv run --project transcriber python transcriber/post_process.py \
-  --audio ~/Documents/Transcripts/my-meeting/audio.wav \
-  --output ~/Documents/Transcripts/my-meeting/transcript_v2.md \
-  --meeting-name "My Meeting"
+uv run --project transcriber python transcriber/cleanup_transcript.py \
+  --input ~/Documents/Transcripts/my-meeting/transcript.md \
+  --output ~/Documents/Transcripts/my-meeting/transcript_clean.md
 ```
 
 **Transcribe a pre-recorded WAV file (no live capture):**
@@ -234,15 +229,13 @@ uv run --project transcriber python transcriber/transcriber.py \
 | `--no-diarize` | — | Disable speaker identification |
 | `--no-save-audio` | — | Don't save audio WAV file |
 
-### post_process.py (Python)
+### cleanup_transcript.py (Python)
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--audio <path>` | required | Path to meeting WAV file |
-| `--output <path>` | required | Output transcript path (.md) |
-| `--meeting-name <name>` | "Meeting" | Meeting name for header |
-| `--model <id>` | `mlx-community/distil-whisper-large-v3` | Whisper model |
-| `--no-diarize` | — | Skip speaker identification |
+| `--input <path>` | required | Path to live transcript (.md) |
+| `--output <path>` | required | Output cleaned transcript path (.md) |
+| `--pause-threshold <f>` | `15.0` | Seconds of pause to start new paragraph |
 
 ## Models Used
 
@@ -268,11 +261,11 @@ meeting-assistant/
 ├── transcriber/                     # Python transcription pipeline
 │   ├── pyproject.toml               # Python dependencies (uv)
 │   ├── transcriber.py               # Main live pipeline
-│   ├── post_process.py              # Offline post-processing
+│   ├── cleanup_transcript.py        # Lightweight text cleanup (no models)
 │   ├── audio_reader.py              # Threaded audio buffer
 │   ├── diarizer.py                  # Sortformer speaker diarization
 │   ├── display.py                   # Terminal + markdown output
-│   ├── vad.py                       # Voice activity detection
+│   ├── vad.py                       # Voice activity detection (webrtcvad)
 │   ├── config.py                    # Configuration constants
 │   └── summary_prompt.md            # LLM summary prompt template
 └── run.sh                           # One-command runner
@@ -307,10 +300,6 @@ meeting-assistant/
 - The transcriber monitors memory and warns above 12 GB
 - Use `--no-diarize` to skip the diarization model (~1-2 GB savings)
 - Use the smaller Whisper model: `--model mlx-community/distil-whisper-medium.en`
-
-**Post-processing takes too long**
-- Processing time is roughly 1/3 of meeting duration on M1 Pro
-- Use `--no-diarize` on post_process.py to skip diarization (faster but no speaker labels)
 
 ## License
 

@@ -28,6 +28,7 @@ from config import (
     CHANNELS,
     CHUNK_DURATION,
     CHUNK_SAMPLES,
+    OVERLAP_DURATION,
     OVERLAP_SAMPLES,
     WHISPER_MODEL,
     ENERGY_THRESHOLD,
@@ -35,6 +36,10 @@ from config import (
     HALLUCINATION_PATTERNS,
     HALLUCINATION_REPEAT_THRESHOLD,
     HALLUCINATION_MIN_LENGTH,
+    WHISPER_NO_SPEECH_THRESHOLD,
+    WHISPER_COMPRESSION_RATIO_THRESHOLD,
+    WHISPER_HALLUCINATION_SILENCE_THRESHOLD,
+    WHISPER_INITIAL_PROMPT_LENGTH,
 )
 from audio_reader import AudioBuffer
 from vad import has_speech
@@ -138,55 +143,158 @@ class HallucinationFilter:
         return False
 
 
+class SpeakerConsistencyTracker:
+    """Stabilizes speaker labels across chunks.
+
+    Sortformer streaming can flip speaker IDs between chunks (e.g., what was
+    Speaker 0 becomes Speaker 1). This tracker uses the overlap region between
+    chunks to detect flips and maintain consistent labels.
+    """
+
+    def __init__(self):
+        self._mapping: dict[int, int] = {}  # raw_id -> stable_id
+        self._prev_chunk_speakers: dict[int, float] = {}  # speaker -> duration in overlap region
+        self._next_stable_id = 0
+
+    def stabilize(self, diar_result, chunk_overlap_seconds: float = 2.0) -> None:
+        """Update the speaker mapping based on overlap with previous chunk.
+
+        Modifies diar_result segments in-place to use stable speaker IDs.
+        """
+        if diar_result is None or not diar_result.segments:
+            return
+
+        if not self._mapping:
+            # First chunk — assign stable IDs directly
+            for seg in diar_result.segments:
+                if seg.speaker not in self._mapping:
+                    self._mapping[seg.speaker] = self._next_stable_id
+                    self._next_stable_id += 1
+        else:
+            # Find speakers active in the overlap region of this chunk
+            overlap_speakers: dict[int, float] = {}
+            for seg in diar_result.segments:
+                if seg.start < chunk_overlap_seconds:
+                    duration = min(seg.end, chunk_overlap_seconds) - seg.start
+                    if duration > 0:
+                        overlap_speakers[seg.speaker] = overlap_speakers.get(seg.speaker, 0.0) + duration
+
+            # Match overlap speakers to previous chunk's overlap speakers
+            new_mapping: dict[int, int] = {}
+            used_stable: set[int] = set()
+
+            # Sort by duration for best matching
+            for raw_id, _ in sorted(overlap_speakers.items(), key=lambda x: -x[1]):
+                best_stable = None
+                best_overlap = 0.0
+                for prev_raw, prev_dur in self._prev_chunk_speakers.items():
+                    stable = self._mapping.get(prev_raw)
+                    if stable is not None and stable not in used_stable:
+                        if prev_dur > best_overlap:
+                            best_overlap = prev_dur
+                            best_stable = stable
+                if best_stable is not None:
+                    new_mapping[raw_id] = best_stable
+                    used_stable.add(best_stable)
+
+            # Assign new stable IDs for speakers not seen in overlap
+            for seg in diar_result.segments:
+                if seg.speaker not in new_mapping:
+                    # Check if this raw ID was in our old mapping
+                    if seg.speaker in self._mapping and self._mapping[seg.speaker] not in used_stable:
+                        new_mapping[seg.speaker] = self._mapping[seg.speaker]
+                        used_stable.add(self._mapping[seg.speaker])
+                    elif seg.speaker not in new_mapping:
+                        new_mapping[seg.speaker] = self._next_stable_id
+                        self._next_stable_id += 1
+
+            self._mapping = new_mapping
+
+        # Record speakers in the tail region for next chunk's overlap matching
+        chunk_duration = max(seg.end for seg in diar_result.segments) if diar_result.segments else 0
+        tail_start = max(0, chunk_duration - chunk_overlap_seconds)
+        self._prev_chunk_speakers = {}
+        for seg in diar_result.segments:
+            if seg.end > tail_start:
+                duration = seg.end - max(seg.start, tail_start)
+                if duration > 0:
+                    self._prev_chunk_speakers[seg.speaker] = (
+                        self._prev_chunk_speakers.get(seg.speaker, 0.0) + duration
+                    )
+
+        # Update dominant_speaker
+        if diar_result.dominant_speaker is not None and diar_result.dominant_speaker in self._mapping:
+            diar_result.dominant_speaker = self._mapping[diar_result.dominant_speaker]
+
+    def map_speaker(self, raw_speaker: int | None) -> int | None:
+        """Map a raw speaker ID to its stable ID."""
+        if raw_speaker is None:
+            return None
+        return self._mapping.get(raw_speaker, raw_speaker)
+
+
 class Deduplicator:
     """Removes overlapping text between consecutive transcription chunks."""
 
     def __init__(self):
-        self._prev_text = ""
+        self._prev_texts: list[str] = []  # last N segment texts for overlap checking
+        self._max_history = 3
 
     def deduplicate(self, new_text: str) -> str:
-        if not self._prev_text or not new_text:
-            self._prev_text = new_text
+        if not self._prev_texts or not new_text:
+            self._prev_texts.append(new_text)
+            if len(self._prev_texts) > self._max_history:
+                self._prev_texts.pop(0)
             return new_text
 
-        result = self._try_char_dedup(new_text)
-        if result is None:
-            result = self._try_word_dedup(new_text)
-        if result is None:
-            result = new_text  # No overlap found, keep full text
+        # Check against last few segments (not just the most recent)
+        for prev_text in reversed(self._prev_texts):
+            result = self._try_char_dedup(prev_text, new_text)
+            if result is not None:
+                self._prev_texts.append(new_text)
+                if len(self._prev_texts) > self._max_history:
+                    self._prev_texts.pop(0)
+                return result
 
-        self._prev_text = new_text
-        return result
+            result = self._try_word_dedup(prev_text, new_text)
+            if result is not None:
+                self._prev_texts.append(new_text)
+                if len(self._prev_texts) > self._max_history:
+                    self._prev_texts.pop(0)
+                return result
 
-    def _try_char_dedup(self, new_text: str) -> str | None:
-        """Compare last 40 chars of previous with prefix of new text."""
-        tail = self._prev_text[-40:].strip().lower()
+        # No overlap found, keep full text
+        self._prev_texts.append(new_text)
+        if len(self._prev_texts) > self._max_history:
+            self._prev_texts.pop(0)
+        return new_text
+
+    def _try_char_dedup(self, prev_text: str, new_text: str) -> str | None:
+        """Compare last 60 chars of previous with prefix of new text."""
+        tail = prev_text[-60:].strip().lower()
         if len(tail) < 10:
             return None
 
         new_lower = new_text.lower()
-        # Try progressively shorter suffixes
         for length in range(len(tail), 9, -1):
             suffix = tail[-length:]
             idx = new_lower.find(suffix)
             if idx != -1:
-                # Found overlap — return text after the overlap
                 after = new_text[idx + length:].strip()
                 return after if after else None
         return None
 
-    def _try_word_dedup(self, new_text: str) -> str | None:
-        """Compare last 6 words of previous with first words of new text."""
-        prev_words = self._prev_text.split()
+    def _try_word_dedup(self, prev_text: str, new_text: str) -> str | None:
+        """Compare last 8 words of previous with first words of new text."""
+        prev_words = prev_text.split()
         new_words = new_text.split()
 
         if len(prev_words) < 3 or len(new_words) < 3:
             return None
 
-        tail_words = prev_words[-6:]
+        tail_words = prev_words[-8:]
 
-        # Try to find the longest matching word sequence
-        for start_len in range(min(6, len(tail_words)), 1, -1):
+        for start_len in range(min(8, len(tail_words)), 1, -1):
             tail_seq = " ".join(tail_words[-start_len:]).lower()
             new_prefix_words = " ".join(new_words[:start_len]).lower()
             if tail_seq == new_prefix_words:
@@ -276,8 +384,10 @@ def main():
     # Main transcription loop
     dedup = Deduplicator()
     hallucination_filter = HallucinationFilter()
+    speaker_tracker = SpeakerConsistencyTracker()
+    previous_text = ""  # Rolling context for Whisper prompt conditioning
     chunk_index = 0
-    memory_check_interval = 30  # Check memory every 30 chunks (~5 min)
+    memory_check_interval = 15  # Check memory every 15 chunks (~5 min at 20s chunks)
 
     while not shutdown_event.is_set():
         chunk = audio_buffer.pop_chunk()
@@ -294,15 +404,19 @@ def main():
             continue
 
         # Calculate timestamp offset for this chunk
-        chunk_offset = chunk_index * (CHUNK_DURATION - 1)  # account for overlap
+        chunk_offset = chunk_index * (CHUNK_DURATION - OVERLAP_DURATION)
 
         # Speaker diarization
         diar_result = None
         if diarizer is not None:
             try:
                 diar_result = diarizer.process_chunk(chunk, sample_rate=SAMPLE_RATE)
+                speaker_tracker.stabilize(diar_result, chunk_overlap_seconds=float(OVERLAP_DURATION))
             except Exception as e:
                 display.status(f"Diarization error: {e}")
+
+        # Build initial_prompt from previous transcription for continuity
+        initial_prompt = previous_text[-WHISPER_INITIAL_PROMPT_LENGTH:] if previous_text else None
 
         # Write to temp WAV and transcribe
         wav_path = samples_to_wav_tempfile(chunk)
@@ -311,6 +425,11 @@ def main():
                 wav_path,
                 path_or_hf_repo=args.model,
                 language="en",
+                initial_prompt=initial_prompt,
+                condition_on_previous_text=True,
+                no_speech_threshold=WHISPER_NO_SPEECH_THRESHOLD,
+                compression_ratio_threshold=WHISPER_COMPRESSION_RATIO_THRESHOLD,
+                hallucination_silence_threshold=WHISPER_HALLUCINATION_SILENCE_THRESHOLD,
             )
             segments = result.get("segments", [])
         except Exception as e:
@@ -320,6 +439,7 @@ def main():
             os.unlink(wav_path)
 
         # Output each segment separately for natural sentence breaks
+        chunk_text_parts = []
         for seg in segments:
             text = seg.get("text", "").strip()
             if not text:
@@ -337,12 +457,18 @@ def main():
             # Calculate absolute timestamp from chunk offset + segment start
             seg_offset = chunk_offset + seg.get("start", 0.0)
 
-            # Get speaker for this specific segment's time range
+            # Get speaker for this specific segment's time range, using stable IDs
             speaker = None
             if diar_result is not None:
-                speaker = diar_result.speaker_at(seg.get("start", 0.0), seg.get("end", 0.0))
+                raw_speaker = diar_result.speaker_at(seg.get("start", 0.0), seg.get("end", 0.0))
+                speaker = speaker_tracker.map_speaker(raw_speaker)
 
             display.show(deduped, offset_seconds=seg_offset, speaker=speaker)
+            chunk_text_parts.append(deduped)
+
+        # Update rolling context for next chunk's prompt
+        if chunk_text_parts:
+            previous_text = " ".join(chunk_text_parts)
 
         chunk_index += 1
 
@@ -354,21 +480,28 @@ def main():
     display.status("Flushing remaining audio...")
     remaining = audio_buffer.pop_remaining()
     if remaining is not None and has_speech(remaining, threshold=args.energy_threshold):
-        chunk_offset = chunk_index * (CHUNK_DURATION - 1)
+        chunk_offset = chunk_index * (CHUNK_DURATION - OVERLAP_DURATION)
 
         diar_result = None
         if diarizer is not None:
             try:
                 diar_result = diarizer.process_chunk(remaining, sample_rate=SAMPLE_RATE)
+                speaker_tracker.stabilize(diar_result, chunk_overlap_seconds=float(OVERLAP_DURATION))
             except Exception:
                 pass
 
+        initial_prompt = previous_text[-WHISPER_INITIAL_PROMPT_LENGTH:] if previous_text else None
         wav_path = samples_to_wav_tempfile(remaining)
         try:
             result = mlx_whisper.transcribe(
                 wav_path,
                 path_or_hf_repo=args.model,
                 language="en",
+                initial_prompt=initial_prompt,
+                condition_on_previous_text=True,
+                no_speech_threshold=WHISPER_NO_SPEECH_THRESHOLD,
+                compression_ratio_threshold=WHISPER_COMPRESSION_RATIO_THRESHOLD,
+                hallucination_silence_threshold=WHISPER_HALLUCINATION_SILENCE_THRESHOLD,
             )
             for seg in result.get("segments", []):
                 text = seg.get("text", "").strip()
@@ -382,7 +515,8 @@ def main():
                 seg_offset = chunk_offset + seg.get("start", 0.0)
                 speaker = None
                 if diar_result is not None:
-                    speaker = diar_result.speaker_at(seg.get("start", 0.0), seg.get("end", 0.0))
+                    raw_speaker = diar_result.speaker_at(seg.get("start", 0.0), seg.get("end", 0.0))
+                    speaker = speaker_tracker.map_speaker(raw_speaker)
                 display.show(deduped, offset_seconds=seg_offset, speaker=speaker)
         except Exception as e:
             display.status(f"Final transcription error: {e}")
@@ -399,24 +533,6 @@ def main():
     if audio_save_path and os.path.exists(audio_save_path):
         size_mb = os.path.getsize(audio_save_path) / (1024 * 1024)
         print(f"Audio saved to: {audio_save_path} ({size_mb:.1f} MB)", file=sys.stderr)
-
-        transcript_dir = os.path.dirname(args.output)
-        final_path = os.path.join(transcript_dir, "transcript_final.md")
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        print(
-            f"\nTo generate an improved transcript with better speaker identification, run:\n"
-            f"  uv run --project {script_dir} python {script_dir}/post_process.py \\\n"
-            f"    --audio {audio_save_path} \\\n"
-            f"    --output {final_path} \\\n"
-            f"    --meeting-name \"{args.meeting_name}\"",
-            file=sys.stderr,
-        )
-
-    print(
-        f"\nTo generate a summary, run: claude\n"
-        f"Then ask: Please summarize the transcript",
-        file=sys.stderr,
-    )
 
 
 if __name__ == "__main__":

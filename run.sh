@@ -10,7 +10,7 @@ mkdir -p "$TRANSCRIPT_DIR"
 echo "Starting transcription for: $MEETING_NAME"
 echo "Transcript will be saved to: $TRANSCRIPT_DIR/transcript.md"
 echo "Audio will be saved to: $TRANSCRIPT_DIR/audio.wav"
-echo "Press Ctrl+C to stop and start post-processing."
+echo "Press Ctrl+C to stop."
 echo ""
 
 # Build release if needed
@@ -27,27 +27,26 @@ fi
         --meeting-name "$MEETING_NAME" \
     || true
 
-# Automatically run post-processing if audio was saved
-AUDIO_FILE="$TRANSCRIPT_DIR/audio.wav"
-FINAL_TRANSCRIPT="$TRANSCRIPT_DIR/transcript_final.md"
+# Lightweight cleanup: merge fragmented lines, group by speaker turns (no models loaded)
+LIVE_TRANSCRIPT="$TRANSCRIPT_DIR/transcript.md"
+CLEAN_TRANSCRIPT="$TRANSCRIPT_DIR/transcript_clean.md"
 
-if [ -f "$AUDIO_FILE" ]; then
+if [ -f "$LIVE_TRANSCRIPT" ]; then
     echo ""
-    echo "Starting post-processing for improved speaker identification..."
-    echo ""
-    uv run --project "$SCRIPT_DIR/transcriber" python "$SCRIPT_DIR/transcriber/post_process.py" \
-        --audio "$AUDIO_FILE" \
-        --output "$FINAL_TRANSCRIPT" \
-        --meeting-name "$MEETING_NAME"
+    echo "Cleaning up transcript..."
+    uv run --project "$SCRIPT_DIR/transcriber" python "$SCRIPT_DIR/transcriber/cleanup_transcript.py" \
+        --input "$LIVE_TRANSCRIPT" \
+        --output "$CLEAN_TRANSCRIPT" \
+    || echo "Cleanup failed, using live transcript as-is."
 fi
 
 # Generate summary using Claude Code
 SUMMARY_FILE="$TRANSCRIPT_DIR/summary.md"
-# Use final transcript if available, otherwise fall back to live transcript
-if [ -f "$FINAL_TRANSCRIPT" ]; then
-    TRANSCRIPT_TO_SUMMARIZE="$FINAL_TRANSCRIPT"
-elif [ -f "$TRANSCRIPT_DIR/transcript.md" ]; then
-    TRANSCRIPT_TO_SUMMARIZE="$TRANSCRIPT_DIR/transcript.md"
+# Use cleaned transcript if available, otherwise fall back to live transcript
+if [ -f "$CLEAN_TRANSCRIPT" ]; then
+    TRANSCRIPT_TO_SUMMARIZE="$CLEAN_TRANSCRIPT"
+elif [ -f "$LIVE_TRANSCRIPT" ]; then
+    TRANSCRIPT_TO_SUMMARIZE="$LIVE_TRANSCRIPT"
 else
     TRANSCRIPT_TO_SUMMARIZE=""
 fi

@@ -48,14 +48,16 @@ def format_timestamp(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+_HALLUCINATION_COMPILED = [re.compile(p) for p in HALLUCINATION_PATTERNS]
+
+
 def is_hallucination(text: str, recent_texts: list) -> bool:
     """Check if text is a Whisper hallucination."""
     stripped = text.strip()
     if len(stripped) < HALLUCINATION_MIN_LENGTH:
         return True
 
-    compiled = [re.compile(p) for p in HALLUCINATION_PATTERNS]
-    for pattern in compiled:
+    for pattern in _HALLUCINATION_COMPILED:
         if pattern.search(stripped):
             return True
 
@@ -122,6 +124,12 @@ def run_diarization(audio_path: str) -> list:
     model = load(DIARIZATION_MODEL)
 
     print("  Running diarization (chunked streaming)...", file=sys.stderr)
+    try:
+        import mlx.core as mx
+        _has_mlx = True
+    except ImportError:
+        _has_mlx = False
+
     segments = []
     chunk_count = 0
     for result in model.generate_stream(
@@ -133,6 +141,9 @@ def run_diarization(audio_path: str) -> list:
         for seg in result.segments:
             segments.append((seg.start, seg.end, seg.speaker))
         chunk_count += 1
+        # Clear Metal cache periodically to prevent GPU memory buildup
+        if _has_mlx and chunk_count % 5 == 0:
+            mx.metal.clear_cache()
         if chunk_count % 10 == 0:
             print(f"    Processed {chunk_count * 30}s...", file=sys.stderr)
 
@@ -140,6 +151,19 @@ def run_diarization(audio_path: str) -> list:
 
     num_speakers = len(set(s[2] for s in segments)) if segments else 0
     print(f"  Diarization complete: {len(segments)} segments, {num_speakers} speakers", file=sys.stderr)
+
+    # Free the diarization model before Whisper loads — both together exceed
+    # available Metal GPU memory on 16GB machines, causing swap thrashing.
+    del model
+    import gc
+    gc.collect()
+    try:
+        import mlx.core as mx
+        mx.metal.clear_cache()
+    except Exception:
+        pass
+    print("  Diarization model unloaded to free memory.", file=sys.stderr)
+
     return segments
 
 
@@ -182,6 +206,7 @@ def run_transcription(audio_path: str, model: str) -> list:
 
     Returns a list of (start, end, text) tuples.
     """
+    import time
     import wave
     import tempfile
 
@@ -196,8 +221,8 @@ def run_transcription(audio_path: str, model: str) -> list:
         total_frames = wf.getnframes()
 
     total_duration = total_frames / framerate
-    chunk_duration = 300  # 5 minutes target per chunk
-    overlap_duration = 10  # 10 second overlap between chunks
+    chunk_duration = 120  # 2 minutes per chunk — keeps Metal GPU memory bounded on 16GB Macs
+    overlap_duration = 5  # 5 second overlap between chunks
     chunk_frames = int(chunk_duration * framerate)
     overlap_frames = int(overlap_duration * framerate)
 
@@ -211,6 +236,8 @@ def run_transcription(audio_path: str, model: str) -> list:
 
     with wave.open(audio_path, "rb") as wf:
         while offset_frame < total_frames:
+            chunk_start_time = time.monotonic()
+
             # Determine chunk end — try to find silence near the target boundary
             target_end = min(offset_frame + chunk_frames, total_frames)
             actual_end = target_end
@@ -249,6 +276,14 @@ def run_transcription(audio_path: str, model: str) -> list:
             finally:
                 os.unlink(tmp_path)
 
+            # Free MLX intermediate tensors after each chunk to prevent
+            # Metal GPU memory from accumulating across chunks.
+            try:
+                import mlx.core as mx
+                mx.metal.clear_cache()
+            except Exception:
+                pass
+
             # Adjust timestamps to absolute position and collect segments
             chunk_offset_seconds = offset_frame / framerate
             chunk_segments = result.get("segments", [])
@@ -282,9 +317,12 @@ def run_transcription(audio_path: str, model: str) -> list:
             else:
                 prev_chunk_last_text = ""
 
+            chunk_elapsed = time.monotonic() - chunk_start_time
             processed_seconds = min(actual_end / framerate, total_duration)
+            chunk_audio_seconds = frames_to_read / framerate
             print(f"    Transcribed {int(processed_seconds // 60)}m {int(processed_seconds % 60)}s / "
-                  f"{int(total_duration // 60)}m {int(total_duration % 60)}s", file=sys.stderr)
+                  f"{int(total_duration // 60)}m {int(total_duration % 60)}s "
+                  f"({chunk_elapsed:.1f}s for {int(chunk_audio_seconds)}s audio)", file=sys.stderr)
 
             # Advance — use smaller overlap when we split on silence
             if actual_end < target_end:
@@ -304,15 +342,36 @@ def align_speakers(transcription: list, diarization: list) -> list:
     For each transcription segment, find the diarization segment(s) that
     overlap and assign the dominant speaker.
 
+    Uses bisect to efficiently find overlapping diarization segments
+    instead of scanning the full list each time.
+
     Returns list of (start, end, speaker_id, text) tuples.
     """
+    import bisect
+
+    if not diarization:
+        return [(s, e, None, t) for s, e, t in transcription]
+
+    # Diarization is already sorted by start time.
+    # Build a list of end times for bisect searching.
+    d_ends = [d[1] for d in diarization]
+
     aligned = []
     for t_start, t_end, text in transcription:
-        # Find overlapping diarization segments
+        # Find first diarization segment that could overlap:
+        # We need d_end > t_start, so find leftmost index where d_end > t_start
+        lo = bisect.bisect_right(d_ends, t_start)
+        # But a segment starting before lo could still overlap if its end > t_start.
+        # bisect_right on d_ends gives us the first segment whose end > t_start,
+        # but we should also check one before in case of edge alignment.
+        lo = max(0, lo - 1)
+
         speaker_overlap: dict[int, float] = {}
-        for d_start, d_end, speaker in diarization:
-            # Skip if no overlap
-            if d_end <= t_start or d_start >= t_end:
+        for j in range(lo, len(diarization)):
+            d_start, d_end, speaker = diarization[j]
+            if d_start >= t_end:
+                break  # All remaining diarization segments are past this transcription segment
+            if d_end <= t_start:
                 continue
             overlap = min(t_end, d_end) - max(t_start, d_start)
             speaker_overlap[speaker] = speaker_overlap.get(speaker, 0.0) + overlap

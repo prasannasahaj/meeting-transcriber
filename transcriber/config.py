@@ -2,8 +2,8 @@
 SAMPLE_RATE = 16000
 CHANNELS = 1
 BYTES_PER_SAMPLE = 4  # Float32
-CHUNK_DURATION = 10  # seconds per transcription chunk
-OVERLAP_DURATION = 1  # seconds of overlap between chunks
+CHUNK_DURATION = 20  # seconds per transcription chunk (20s gives Whisper better context)
+OVERLAP_DURATION = 2  # seconds of overlap between chunks
 
 # Derived
 CHUNK_SAMPLES = SAMPLE_RATE * CHUNK_DURATION
@@ -13,6 +13,12 @@ CHUNK_BYTES = CHUNK_SAMPLES * BYTES_PER_SAMPLE
 # Model settings
 WHISPER_MODEL = "mlx-community/distil-whisper-large-v3"
 # Fallback for lower memory: "mlx-community/distil-whisper-medium.en"
+
+# Whisper quality settings
+WHISPER_NO_SPEECH_THRESHOLD = 0.6  # Skip segments where P(no_speech) > this
+WHISPER_COMPRESSION_RATIO_THRESHOLD = 2.4  # Skip segments with high compression (hallucination)
+WHISPER_HALLUCINATION_SILENCE_THRESHOLD = 2.0  # Skip if >2s silence in segment (likely hallucination)
+WHISPER_INITIAL_PROMPT_LENGTH = 200  # Max chars from previous text to use as prompt context
 
 # VAD settings
 ENERGY_THRESHOLD = 0.01  # RMS energy threshold for speech detection (fallback)
