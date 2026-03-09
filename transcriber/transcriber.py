@@ -9,6 +9,7 @@ to terminal and markdown file.
 
 import argparse
 import os
+import re
 import signal
 import struct
 import sys
@@ -31,6 +32,9 @@ from config import (
     WHISPER_MODEL,
     ENERGY_THRESHOLD,
     MEMORY_WARNING_GB,
+    HALLUCINATION_PATTERNS,
+    HALLUCINATION_REPEAT_THRESHOLD,
+    HALLUCINATION_MIN_LENGTH,
 )
 from audio_reader import AudioBuffer
 from vad import has_speech
@@ -100,6 +104,38 @@ def samples_to_wav_tempfile(samples: np.ndarray) -> str:
     finally:
         os.close(fd)
     return path
+
+
+class HallucinationFilter:
+    """Detects and filters Whisper hallucinations."""
+
+    def __init__(self):
+        self._compiled = [re.compile(p) for p in HALLUCINATION_PATTERNS]
+        self._recent_texts: list[str] = []
+
+    def is_hallucination(self, text: str) -> bool:
+        """Returns True if text looks like a Whisper hallucination."""
+        stripped = text.strip()
+
+        # Too short
+        if len(stripped) < HALLUCINATION_MIN_LENGTH:
+            return True
+
+        # Matches known hallucination patterns
+        for pattern in self._compiled:
+            if pattern.search(stripped):
+                return True
+
+        # Repetition detection: same text repeated too many times
+        normalized = stripped.lower().strip(" .,!?")
+        self._recent_texts.append(normalized)
+        if len(self._recent_texts) > HALLUCINATION_REPEAT_THRESHOLD * 2:
+            self._recent_texts = self._recent_texts[-HALLUCINATION_REPEAT_THRESHOLD * 2:]
+
+        if self._recent_texts.count(normalized) >= HALLUCINATION_REPEAT_THRESHOLD:
+            return True
+
+        return False
 
 
 class Deduplicator:
@@ -239,6 +275,7 @@ def main():
 
     # Main transcription loop
     dedup = Deduplicator()
+    hallucination_filter = HallucinationFilter()
     chunk_index = 0
     memory_check_interval = 30  # Check memory every 30 chunks (~5 min)
 
@@ -288,6 +325,10 @@ def main():
             if not text:
                 continue
 
+            # Filter hallucinations
+            if hallucination_filter.is_hallucination(text):
+                continue
+
             # Deduplicate overlap (first segment of chunk may overlap with previous chunk)
             deduped = dedup.deduplicate(text)
             if not deduped:
@@ -332,6 +373,8 @@ def main():
             for seg in result.get("segments", []):
                 text = seg.get("text", "").strip()
                 if not text:
+                    continue
+                if hallucination_filter.is_hallucination(text):
                     continue
                 deduped = dedup.deduplicate(text)
                 if not deduped:

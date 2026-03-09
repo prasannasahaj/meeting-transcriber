@@ -15,7 +15,24 @@ WHISPER_MODEL = "mlx-community/distil-whisper-large-v3"
 # Fallback for lower memory: "mlx-community/distil-whisper-medium.en"
 
 # VAD settings
-ENERGY_THRESHOLD = 0.01  # RMS energy threshold for speech detection
+ENERGY_THRESHOLD = 0.01  # RMS energy threshold for speech detection (fallback)
+WEBRTCVAD_AGGRESSIVENESS = 3  # 0-3, higher = more aggressive filtering (3 = least false positives)
+WEBRTCVAD_FRAME_MS = 30  # Frame size in ms (must be 10, 20, or 30)
+WEBRTCVAD_SPEECH_RATIO = 0.3  # Fraction of frames that must be speech to consider chunk as speech
+
+# Hallucination filtering
+HALLUCINATION_PATTERNS = [
+    r"(?i)thank(s| you)[\s,.!]*(?:for watching|for listening)?[\s,.!]*$",
+    r"(?i)^(please )?subscribe",
+    r"(?i)^(please )?like and subscribe",
+    r"(?i)^see you (next time|in the next)",
+    r"(?i)^goodbye[\s,.!]*$",
+    r"(?i)^bye[\s,.!]*$",
+    r"(?i)^you$",
+    r"(?i)^\.+$",
+]
+HALLUCINATION_REPEAT_THRESHOLD = 3  # Max allowed consecutive repetitions of the same phrase
+HALLUCINATION_MIN_LENGTH = 2  # Segments shorter than this (chars) are filtered
 
 # Diarization settings
 DIARIZATION_MODEL = "mlx-community/diar_streaming_sortformer_4spk-v2.1-fp16"

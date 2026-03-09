@@ -8,6 +8,8 @@ dependencies = [
     "mlx-audio",
     "mlx-whisper>=0.4.3",
     "numpy>=2.4.2",
+    "setuptools>=82.0.0",
+    "webrtcvad-wheels>=2.0.11.post1",
 ]
 
 [tool.uv.sources]

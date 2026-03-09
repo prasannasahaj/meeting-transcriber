@@ -11,13 +11,23 @@ Usage:
 
 import argparse
 import os
+import re
 import sys
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from config import SAMPLE_RATE, WHISPER_MODEL, DIARIZATION_MODEL, DIARIZATION_THRESHOLD, SPEAKER_LABELS
+from config import (
+    SAMPLE_RATE,
+    WHISPER_MODEL,
+    DIARIZATION_MODEL,
+    DIARIZATION_THRESHOLD,
+    SPEAKER_LABELS,
+    HALLUCINATION_PATTERNS,
+    HALLUCINATION_REPEAT_THRESHOLD,
+    HALLUCINATION_MIN_LENGTH,
+)
 
 
 def parse_args():
@@ -36,6 +46,65 @@ def format_timestamp(seconds: float) -> str:
     m = (total % 3600) // 60
     s = total % 60
     return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def is_hallucination(text: str, recent_texts: list) -> bool:
+    """Check if text is a Whisper hallucination."""
+    stripped = text.strip()
+    if len(stripped) < HALLUCINATION_MIN_LENGTH:
+        return True
+
+    compiled = [re.compile(p) for p in HALLUCINATION_PATTERNS]
+    for pattern in compiled:
+        if pattern.search(stripped):
+            return True
+
+    normalized = stripped.lower().strip(" .,!?")
+    recent_texts.append(normalized)
+    if len(recent_texts) > HALLUCINATION_REPEAT_THRESHOLD * 2:
+        del recent_texts[:len(recent_texts) - HALLUCINATION_REPEAT_THRESHOLD * 2]
+
+    if recent_texts.count(normalized) >= HALLUCINATION_REPEAT_THRESHOLD:
+        return True
+
+    return False
+
+
+def fuzzy_text_overlap(prev_text: str, new_text: str) -> str | None:
+    """Fuzzy chunk-boundary deduplication.
+
+    Compares the tail of prev_text with the head of new_text using
+    character-level and word-level matching. Returns the de-duplicated
+    portion of new_text (text after the overlap), or None if no overlap found.
+    """
+    if not prev_text or not new_text:
+        return None
+
+    # Character-level: compare last 60 chars of prev with start of new
+    tail = prev_text[-60:].strip().lower()
+    new_lower = new_text.lower()
+    for length in range(len(tail), 9, -1):
+        suffix = tail[-length:]
+        idx = new_lower.find(suffix)
+        if idx != -1:
+            after = new_text[idx + length:].strip()
+            return after if after else ""
+
+    # Word-level: compare last 8 words of prev with first words of new
+    prev_words = prev_text.split()
+    new_words = new_text.split()
+    if len(prev_words) < 3 or len(new_words) < 3:
+        return None
+
+    tail_words = prev_words[-8:]
+    for start_len in range(min(8, len(tail_words)), 1, -1):
+        tail_seq = " ".join(tail_words[-start_len:]).lower()
+        new_prefix = " ".join(new_words[:start_len]).lower()
+        if tail_seq == new_prefix:
+            after = " ".join(new_words[start_len:])
+            return after if after else ""
+
+    return None
 
 
 def run_diarization(audio_path: str) -> list:
@@ -74,12 +143,42 @@ def run_diarization(audio_path: str) -> list:
     return segments
 
 
+def _find_silence_split_wav(audio_path: str, start_frame: int, end_frame: int,
+                             framerate: int, sample_width: int, n_channels: int) -> int | None:
+    """Find a silence gap in a region of the WAV file for smart chunking."""
+    import wave
+    from vad import find_silence_split
+
+    with wave.open(audio_path, "rb") as wf:
+        wf.setpos(start_frame)
+        frames_to_read = end_frame - start_frame
+        raw_data = wf.readframes(frames_to_read)
+
+    # Convert to Float32 mono for VAD
+    if sample_width == 2:
+        samples = np.frombuffer(raw_data, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sample_width == 4:
+        samples = np.frombuffer(raw_data, dtype=np.float32)
+    else:
+        return None
+
+    if n_channels > 1:
+        samples = samples.reshape(-1, n_channels).mean(axis=1)
+
+    split_sample = find_silence_split(samples, min_silence_ms=500)
+    if split_sample is not None:
+        return start_frame + split_sample
+    return None
+
+
 def run_transcription(audio_path: str, model: str) -> list:
     """Run Whisper transcription in chunks to avoid OOM on long audio.
 
-    Reads the WAV file and processes it in 5-minute chunks with 10-second
-    overlap. Each chunk is written to a temp file, transcribed, and the
-    segment timestamps are adjusted to absolute positions.
+    Uses silence-aware chunking: targets ~5-minute chunks but adjusts
+    boundaries to fall on silence gaps for cleaner splits. Falls back to
+    fixed boundaries when no silence is found.
+
+    Applies fuzzy chunk-boundary deduplication and hallucination filtering.
 
     Returns a list of (start, end, text) tuples.
     """
@@ -97,23 +196,38 @@ def run_transcription(audio_path: str, model: str) -> list:
         total_frames = wf.getnframes()
 
     total_duration = total_frames / framerate
-    chunk_duration = 300  # 5 minutes per chunk
+    chunk_duration = 300  # 5 minutes target per chunk
     overlap_duration = 10  # 10 second overlap between chunks
     chunk_frames = int(chunk_duration * framerate)
     overlap_frames = int(overlap_duration * framerate)
 
     print(f"  Transcribing {int(total_duration // 60)}m {int(total_duration % 60)}s "
-          f"in {int(total_duration // chunk_duration) + 1} chunks...", file=sys.stderr)
+          f"in ~{int(total_duration // chunk_duration) + 1} chunks...", file=sys.stderr)
 
     all_segments = []
     offset_frame = 0
-    prev_end_text = ""  # for dedup at chunk boundaries
+    prev_chunk_last_text = ""  # for fuzzy dedup at chunk boundaries
+    recent_texts: list[str] = []  # for hallucination detection
 
     with wave.open(audio_path, "rb") as wf:
         while offset_frame < total_frames:
+            # Determine chunk end — try to find silence near the target boundary
+            target_end = min(offset_frame + chunk_frames, total_frames)
+            actual_end = target_end
+
+            if target_end < total_frames:
+                # Look for silence in the last 20% of the target chunk
+                search_start = offset_frame + int(chunk_frames * 0.8)
+                split_point = _find_silence_split_wav(
+                    audio_path, search_start, target_end,
+                    framerate, sample_width, n_channels,
+                )
+                if split_point is not None:
+                    actual_end = split_point
+
             # Read chunk
             wf.setpos(offset_frame)
-            frames_to_read = min(chunk_frames, total_frames - offset_frame)
+            frames_to_read = actual_end - offset_frame
             raw_data = wf.readframes(frames_to_read)
 
             # Write to temp WAV
@@ -137,33 +251,48 @@ def run_transcription(audio_path: str, model: str) -> list:
 
             # Adjust timestamps to absolute position and collect segments
             chunk_offset_seconds = offset_frame / framerate
-            for seg in result.get("segments", []):
+            chunk_segments = result.get("segments", [])
+
+            for i, seg in enumerate(chunk_segments):
                 text = seg.get("text", "").strip()
                 if not text:
+                    continue
+
+                # Hallucination filter
+                if is_hallucination(text, recent_texts):
                     continue
 
                 abs_start = chunk_offset_seconds + seg["start"]
                 abs_end = chunk_offset_seconds + seg["end"]
 
-                # Simple dedup at chunk boundary: skip if text matches end of previous chunk
-                if prev_end_text and text == prev_end_text:
-                    continue
+                # Fuzzy dedup at chunk boundary (first few segments)
+                if prev_chunk_last_text and i < 3:
+                    overlap_result = fuzzy_text_overlap(prev_chunk_last_text, text)
+                    if overlap_result is not None:
+                        if overlap_result == "":
+                            continue  # Entire segment was overlap
+                        text = overlap_result
 
                 all_segments.append((abs_start, abs_end, text))
 
             # Track last segment text for boundary dedup
-            if result.get("segments"):
-                last_text = result["segments"][-1].get("text", "").strip()
-                prev_end_text = last_text
+            if chunk_segments:
+                last_text = chunk_segments[-1].get("text", "").strip()
+                prev_chunk_last_text = last_text
             else:
-                prev_end_text = ""
+                prev_chunk_last_text = ""
 
-            processed_seconds = min((offset_frame + frames_to_read) / framerate, total_duration)
+            processed_seconds = min(actual_end / framerate, total_duration)
             print(f"    Transcribed {int(processed_seconds // 60)}m {int(processed_seconds % 60)}s / "
                   f"{int(total_duration // 60)}m {int(total_duration % 60)}s", file=sys.stderr)
 
-            # Advance by chunk minus overlap
-            offset_frame += chunk_frames - overlap_frames
+            # Advance — use smaller overlap when we split on silence
+            if actual_end < target_end:
+                # Split on silence — minimal overlap needed
+                offset_frame = actual_end
+            else:
+                # Fixed boundary — use standard overlap
+                offset_frame = actual_end - overlap_frames
 
     print(f"  Transcription complete: {len(all_segments)} segments", file=sys.stderr)
     return all_segments
