@@ -115,35 +115,13 @@ def align_speakers(transcription: list, diarization: list) -> list:
     return aligned
 
 
-def merge_consecutive_speaker(aligned: list) -> list:
-    """Merge consecutive segments from the same speaker into paragraphs.
-
-    Groups adjacent segments by the same speaker, combining their text
-    but keeping the first segment's start time and last segment's end time.
-    """
-    if not aligned:
-        return []
-
-    merged = []
-    current_start, current_end, current_speaker, current_text = aligned[0]
-
-    for start, end, speaker, text in aligned[1:]:
-        if speaker == current_speaker:
-            # Same speaker — append text, extend end time
-            current_text += " " + text
-            current_end = end
-        else:
-            # Speaker changed — emit current group, start new one
-            merged.append((current_start, current_end, current_speaker, current_text))
-            current_start, current_end, current_speaker, current_text = start, end, speaker, text
-
-    # Don't forget the last group
-    merged.append((current_start, current_end, current_speaker, current_text))
-    return merged
-
-
 def write_transcript(segments: list, output_path: str, meeting_name: str, audio_duration: float):
-    """Write the final transcript as markdown."""
+    """Write the final transcript as markdown.
+
+    Each sentence gets its own line with a timestamp. Speaker labels are shown
+    on every line, with an extra blank line inserted when the speaker changes
+    for visual separation.
+    """
     from datetime import datetime
 
     with open(output_path, "w", encoding="utf-8") as f:
@@ -153,7 +131,13 @@ def write_transcript(segments: list, output_path: str, meeting_name: str, audio_
         f.write("**Post-processed:** Full-audio re-transcription with offline diarization\n\n")
         f.write("---\n\n")
 
+        prev_speaker = None
         for start, end, speaker, text in segments:
+            # Add extra separator when speaker changes
+            if prev_speaker is not None and speaker != prev_speaker:
+                f.write("\n")
+            prev_speaker = speaker
+
             ts = format_timestamp(start)
             if speaker is not None:
                 label = SPEAKER_LABELS[speaker] if speaker < len(SPEAKER_LABELS) else f"Speaker {speaker + 1}"
@@ -195,16 +179,14 @@ def main():
         print("  No speech detected in audio.", file=sys.stderr)
         return
 
-    # Step 3: Align speakers with transcription
+    # Step 3: Align speakers with transcription (keep individual sentences)
     if diarization:
         aligned = align_speakers(transcription, diarization)
-        # Step 4: Merge consecutive same-speaker segments
-        merged = merge_consecutive_speaker(aligned)
     else:
-        merged = [(s, e, None, t) for s, e, t in transcription]
+        aligned = [(s, e, None, t) for s, e, t in transcription]
 
-    # Step 5: Write final transcript
-    write_transcript(merged, args.output, args.meeting_name, duration)
+    # Step 4: Write final transcript
+    write_transcript(aligned, args.output, args.meeting_name, duration)
 
     print(f"\nPost-processing complete.", file=sys.stderr)
     print(f"To generate a summary, run: claude", file=sys.stderr)
