@@ -35,7 +35,7 @@ from config import (
 from audio_reader import AudioBuffer
 from vad import has_speech
 from display import Display
-from diarizer import Diarizer
+from diarizer import Diarizer, DiarizationResult
 
 
 def parse_args():
@@ -246,14 +246,14 @@ def main():
             chunk_index += 1
             continue
 
-        # Calculate timestamp offset
-        offset_seconds = chunk_index * (CHUNK_DURATION - 1)  # account for overlap
+        # Calculate timestamp offset for this chunk
+        chunk_offset = chunk_index * (CHUNK_DURATION - 1)  # account for overlap
 
         # Speaker diarization
-        speaker = None
+        diar_result = None
         if diarizer is not None:
             try:
-                speaker = diarizer.process_chunk(chunk, sample_rate=SAMPLE_RATE)
+                diar_result = diarizer.process_chunk(chunk, sample_rate=SAMPLE_RATE)
             except Exception as e:
                 display.status(f"Diarization error: {e}")
 
@@ -265,18 +265,33 @@ def main():
                 path_or_hf_repo=args.model,
                 language="en",
             )
-            text = result.get("text", "").strip()
+            segments = result.get("segments", [])
         except Exception as e:
             display.status(f"Transcription error: {e}")
-            text = ""
+            segments = []
         finally:
             os.unlink(wav_path)
 
-        if text:
-            # Deduplicate overlap
+        # Output each segment separately for natural sentence breaks
+        for seg in segments:
+            text = seg.get("text", "").strip()
+            if not text:
+                continue
+
+            # Deduplicate overlap (first segment of chunk may overlap with previous chunk)
             deduped = dedup.deduplicate(text)
-            if deduped:
-                display.show(deduped, offset_seconds=offset_seconds, speaker=speaker)
+            if not deduped:
+                continue
+
+            # Calculate absolute timestamp from chunk offset + segment start
+            seg_offset = chunk_offset + seg.get("start", 0.0)
+
+            # Get speaker for this specific segment's time range
+            speaker = None
+            if diar_result is not None:
+                speaker = diar_result.speaker_at(seg.get("start", 0.0), seg.get("end", 0.0))
+
+            display.show(deduped, offset_seconds=seg_offset, speaker=speaker)
 
         chunk_index += 1
 
@@ -288,12 +303,12 @@ def main():
     display.status("Flushing remaining audio...")
     remaining = audio_buffer.pop_remaining()
     if remaining is not None and has_speech(remaining, threshold=args.energy_threshold):
-        offset_seconds = chunk_index * (CHUNK_DURATION - 1)
+        chunk_offset = chunk_index * (CHUNK_DURATION - 1)
 
-        speaker = None
+        diar_result = None
         if diarizer is not None:
             try:
-                speaker = diarizer.process_chunk(remaining, sample_rate=SAMPLE_RATE)
+                diar_result = diarizer.process_chunk(remaining, sample_rate=SAMPLE_RATE)
             except Exception:
                 pass
 
@@ -304,11 +319,18 @@ def main():
                 path_or_hf_repo=args.model,
                 language="en",
             )
-            text = result.get("text", "").strip()
-            if text:
+            for seg in result.get("segments", []):
+                text = seg.get("text", "").strip()
+                if not text:
+                    continue
                 deduped = dedup.deduplicate(text)
-                if deduped:
-                    display.show(deduped, offset_seconds=offset_seconds, speaker=speaker)
+                if not deduped:
+                    continue
+                seg_offset = chunk_offset + seg.get("start", 0.0)
+                speaker = None
+                if diar_result is not None:
+                    speaker = diar_result.speaker_at(seg.get("start", 0.0), seg.get("end", 0.0))
+                display.show(deduped, offset_seconds=seg_offset, speaker=speaker)
         except Exception as e:
             display.status(f"Final transcription error: {e}")
         finally:
