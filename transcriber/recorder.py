@@ -33,10 +33,13 @@ SAMPLE_RATE = 16000
 BLOCK_SAMPLES = 1024
 BYTES_PER_SAMPLE = 4  # Float32 internally; we write Int16 to WAV
 
-MIC_DEVICE_CANDIDATES = (
-    os.environ.get("MEETING_MIC_DEVICE", ""),
-    "MacBook Pro Microphone",
-)
+# Mic candidates: explicit env override wins, otherwise we use whatever macOS
+# currently considers the default input device (so plugging in AirPods or a
+# Bluetooth headset and selecting it in Sound settings "just works").
+# "MacBook Pro Microphone" is a last-resort fallback if no default is set.
+MIC_OVERRIDE = os.environ.get("MEETING_MIC_DEVICE", "")
+MIC_FALLBACK_NAME = "MacBook Pro Microphone"
+
 LOOPBACK_DEVICE_CANDIDATES = (
     os.environ.get("MEETING_LOOPBACK_DEVICE", ""),
     "BlackHole 2ch",
@@ -74,6 +77,47 @@ def find_device(sd, candidates, override=None) -> Optional[tuple[int, dict]]:
         for i, d in enumerate(devs):
             if d["name"] == name and d["max_input_channels"] > 0:
                 return i, d
+    return None
+
+
+def find_mic(sd, override=None) -> Optional[tuple[int, dict]]:
+    """Pick the mic input device.
+
+    Priority order:
+      1. Explicit CLI/env override (a name substring or device index).
+      2. The macOS default input device — whatever you've selected in
+         System Settings → Sound → Input (AirPods, BlackHole, headset, …).
+         This makes the recorder "just work" with whatever mic you've
+         told the OS to use, without per-run config.
+      3. Last-resort fallback: "MacBook Pro Microphone".
+    """
+    # 1. Explicit override
+    if override:
+        match = find_device(sd, [], override=override)
+        if match:
+            return match
+        # If the user passed something explicit and we couldn't match it,
+        # don't silently fall back — that hides bugs in their config.
+        raise RuntimeError(f"No input device matching '{override}'.")
+
+    devs = sd.query_devices()
+
+    # 2. macOS default input device
+    try:
+        default_in_idx = sd.default.device[0]  # (input, output)
+    except Exception:
+        default_in_idx = None
+
+    if isinstance(default_in_idx, int) and 0 <= default_in_idx < len(devs):
+        d = devs[default_in_idx]
+        if d["max_input_channels"] > 0:
+            return default_in_idx, d
+
+    # 3. Last-resort fallback by name
+    for i, d in enumerate(devs):
+        if d["name"] == MIC_FALLBACK_NAME and d["max_input_channels"] > 0:
+            return i, d
+
     return None
 
 
@@ -239,7 +283,12 @@ def main():
     args = parse_args()
     import sounddevice as sd
 
-    mic = find_device(sd, MIC_DEVICE_CANDIDATES, args.mic_device)
+    mic_override = args.mic_device or MIC_OVERRIDE or None
+    try:
+        mic = find_mic(sd, override=mic_override)
+    except RuntimeError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     if not mic:
         print("Error: no microphone input device found.", file=sys.stderr)
         sys.exit(1)

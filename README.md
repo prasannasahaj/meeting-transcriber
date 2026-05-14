@@ -235,6 +235,10 @@ meeting-transcriber/
 - Make sure you rebooted after installing BlackHole.
 - Use `--list-devices` to confirm what your Mac can see.
 
+**Wrong microphone is being recorded**
+- The recorder auto-follows your **macOS default input device**. Change it in System Settings → Sound → Input (or in Control Center → Sound → click the chevron next to Input) before starting the recording. Bluetooth headsets, AirPods, USB mics all work.
+- To override per-run: pass `--mic "WH-CH720N"` to recorder, or set `MEETING_MIC_DEVICE` env var.
+
 **Transcript only has my voice, not the other meeting participants**
 - System audio isn't being routed through BlackHole. `run.sh` normally flips Output for you, but if you stopped it with `kill -9` instead of Ctrl+C the toggle may not have run. Try `./record-mode.sh status` to check, or manually set Output to "Speakers + BlackHole" in System Settings.
 
