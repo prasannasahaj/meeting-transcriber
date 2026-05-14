@@ -139,7 +139,7 @@ uv run --project transcriber python transcriber/transcriber.py \
 uv run --project transcriber python transcriber/transcriber.py --list-devices
 ```
 
-**Use a specific input device** (defaults to the `Meeting Input` aggregate device):
+**Use a specific input device** (live mode only; offline mode reads from the WAV file):
 ```bash
 uv run --project transcriber python transcriber/transcriber.py \
   --device "MacBook Pro Microphone" \
@@ -174,7 +174,7 @@ uv run --project transcriber python transcriber/cleanup_transcript.py \
 |------|---------|-------------|
 | `--output <path>` | none | Transcript output file (.md) |
 | `--meeting-name <name>` | "Meeting" | Meeting name for header |
-| `--device <name\|idx>` | auto-detect "Meeting Input" | Audio input device |
+| `--device <name\|idx>` | macOS default input | Audio input device (live mode only) |
 | `--list-devices` | — | List input devices and exit |
 | `--input-file <wav>` | — | Read a WAV file instead of capturing live audio |
 | `--model <id>` | `mlx-community/distil-whisper-medium.en` | Whisper model (use `distil-whisper-large-v3` for higher accuracy on 16GB+ machines, `distil-whisper-small.en` for less memory) |
@@ -230,9 +230,10 @@ meeting-transcriber/
 
 ## Troubleshooting
 
-**"No suitable audio input device found" / "Meeting Input not found"**
+**"No suitable audio input device found"**
 - Run `./setup_audio.sh` to install BlackHole and walk through the Audio MIDI Setup steps.
 - Make sure you rebooted after installing BlackHole.
+- The recorder follows your macOS default input device; check System Settings → Sound → Input.
 - Use `--list-devices` to confirm what your Mac can see.
 
 **Wrong microphone is being recorded**

@@ -55,7 +55,8 @@ def parse_args():
     parser.add_argument("--no-diarize", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-save-audio", action="store_true", help="Don't save raw audio for post-processing")
     parser.add_argument("--device", type=str, default=None,
-                        help="Audio input device (name substring or index). Default: auto-detect 'Meeting Input' aggregate device.")
+                        help="Audio input device for live mode (name substring or index). "
+                             "Unused for offline transcription via --input-file.")
     parser.add_argument("--list-devices", action="store_true",
                         help="List available audio input devices and exit.")
     return parser.parse_args()
