@@ -356,7 +356,18 @@ class VadSession:
     def _trim_buffer(self) -> None:
         """Drop retained audio we're guaranteed not to need anymore."""
         if self._state == _State.SILENCE:
-            keep_from = self._session_end_sample() - self._pre_speech_pad_samples
+            # When silence transitions to speech, _advance() will set
+            # _speech_start_sample = cursor - pre_speech_pad - SILERO_FRAME_SAMPLES
+            # (one extra frame back, because the current frame just confirmed
+            # speech and we want everything from one frame before its start).
+            # The trim must leave that much audio behind — anything less means
+            # _build_chunk() asserts because start_sample < retained_start.
+            # Add a small safety margin (one full frame) on top.
+            keep_from = (
+                self._session_end_sample()
+                - self._pre_speech_pad_samples
+                - SILERO_FRAME_SAMPLES * 2
+            )
         else:
             # In speech: keep everything from the (padded) speech start.
             keep_from = self._speech_start_sample

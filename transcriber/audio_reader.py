@@ -106,16 +106,26 @@ class AudioBuffer:
                 # Feed VAD; enqueue any completed speech chunks.
                 for chunk in self._vad.process(samples):
                     self._enqueue(chunk)
-        except Exception:
-            # Best-effort: ensure consumer wakes up.
-            pass
+        except Exception as e:
+            # Surface the error — silent swallowing here previously caused a
+            # bug where a VAD-buffer-trim assertion truncated long transcripts
+            # at ~half the audio length with no visible failure.
+            import traceback
+            print(
+                f"\nAudioBuffer reader thread crashed: {type(e).__name__}: {e}",
+                file=sys.stderr, flush=True,
+            )
+            traceback.print_exc(file=sys.stderr)
         finally:
             # Flush any in-progress speech.
             try:
                 for chunk in self._vad.finish():
                     self._enqueue(chunk)
-            except Exception:
-                pass
+            except Exception as e:
+                print(
+                    f"AudioBuffer finish() failed: {type(e).__name__}: {e}",
+                    file=sys.stderr, flush=True,
+                )
 
             self._eof.set()
             if not self._shutdown_event.is_set():
