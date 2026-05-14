@@ -7,11 +7,13 @@
 # rebuild of our old Swift AudioCapture binary re-prompt for permission
 # (and silently drop audio when denied).
 #
-# Solution: install BlackHole (a free virtual audio loopback driver),
-# then create an Aggregate Device that combines [your mic, BlackHole]
-# and a Multi-Output Device that sends speaker audio to both [your real
-# speakers, BlackHole]. Then we capture audio with a normal CoreAudio
-# input read — no Screen Recording permission, no code signing.
+# Solution: install BlackHole (a free virtual audio loopback driver) and
+# create a Multi-Output Device that sends speaker audio to both [your real
+# speakers, BlackHole]. Our Python capture opens TWO independent
+# InputStreams (mic + BlackHole 2ch) and software-mixes them — no
+# aggregate input device needed, because aggregate devices are fragile
+# (clock source / drift correction / sub-device "Use" checkboxes all have
+# to be right or the aggregate silently produces zero audio).
 #
 # This script is idempotent. Run it once and then `./run.sh <meeting>`
 # works.
@@ -62,42 +64,33 @@ if ! system_profiler SPAudioDataType 2>/dev/null | grep -q "BlackHole 2ch"; then
 fi
 echo "✓ BlackHole driver is loaded."
 
-# ---- 4. Check for our Aggregate Device ----
-print_section "Checking for 'Meeting Input' aggregate device"
 SP_OUTPUT=$(system_profiler SPAudioDataType 2>/dev/null)
 
-if echo "$SP_OUTPUT" | grep -q "Meeting Input:"; then
-    echo "✓ Aggregate device 'Meeting Input' exists."
+# ---- 4. Multi-Output Device (system audio routing) ----
+print_section "Checking for 'Speakers + BlackHole' multi-output device"
+if echo "$SP_OUTPUT" | grep -q "Speakers + BlackHole:"; then
+    echo "✓ Multi-output 'Speakers + BlackHole' exists."
 else
     cat <<'INSTR'
-✗ The 'Meeting Input' aggregate device is not set up yet.
+✗ The 'Speakers + BlackHole' multi-output device is not set up yet.
+
+  We need this so macOS sends system audio (other meeting participants'
+  voices) to both your real speakers AND BlackHole. Without it the
+  transcript will only have YOUR mic.
 
   One-time setup in Audio MIDI Setup (we'll open it for you):
 
-  1. Click the [+] button at the bottom-left → "Create Aggregate Device"
-  2. Rename it to:           Meeting Input
+  1. Click the [+] button at the bottom-left → "Create Multi-Output Device"
+  2. Rename it to:           Speakers + BlackHole
   3. In the right panel, check both:
-       ☑ MacBook Pro Microphone  (or your preferred mic)
-       ☑ BlackHole 2ch
-  4. Make sure "Drift Correction" is checked on BlackHole 2ch
-  5. Set Sample Rate to:     16,000 Hz   (preferred — matches Whisper)
-                              or 48,000 Hz if 16k isn't offered;
-                              we'll resample automatically.
-
-  Then create a Multi-Output Device so audio still reaches your speakers:
-
-  6. Click [+] again → "Create Multi-Output Device"
-  7. Rename it to:           Speakers + BlackHole
-  8. Check both:
        ☑ MacBook Pro Speakers  (or your preferred output)
        ☑ BlackHole 2ch
-  9. Tick "Drift Correction" on BlackHole 2ch.
+  4. Tick "Drift Correction" on the BlackHole 2ch row.
+  5. CLOSE Audio MIDI Setup.
 
- 10. CLOSE Audio MIDI Setup.
-
- 11. System Settings → Sound → Output: select "Speakers + BlackHole"
-     (do this whenever you want to record a meeting; switch back to
-      "MacBook Pro Speakers" afterwards).
+  run.sh auto-selects "Speakers + BlackHole" as Output before each
+  recording and restores your previous device when you Ctrl+C, so you
+  don't have to flip it manually.
 
   Re-run ./setup_audio.sh to verify. Opening Audio MIDI Setup now...
 INSTR
@@ -105,30 +98,22 @@ INSTR
     exit 1
 fi
 
-# ---- 5. Optional: check Multi-Output Device exists ----
-print_section "Checking for 'Speakers + BlackHole' multi-output device"
-if echo "$SP_OUTPUT" | grep -q "Speakers + BlackHole:"; then
-    echo "✓ Multi-output 'Speakers + BlackHole' exists."
-else
-    echo "ℹ Multi-output 'Speakers + BlackHole' not found."
-    echo "  Without it, system audio (other meeting participants' voices) won't"
-    echo "  be routed into BlackHole, so transcripts will only contain YOUR voice."
-    echo "  Create it in Audio MIDI Setup (see steps 6-9 above)."
-fi
-
-# ---- 6. Sanity-check the device shows up to sounddevice ----
-print_section "Verifying Python can see 'Meeting Input'"
+# ---- 5. Sanity-check Python sees the mic AND BlackHole ----
+print_section "Verifying Python can see mic + BlackHole"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 uv run --project "$SCRIPT_DIR/transcriber" python -c "
 import sys, sounddevice as sd
-devices = sd.query_devices()
-match = [d for d in devices if d['name'] == 'Meeting Input' and d['max_input_channels'] > 0]
-if match:
-    d = match[0]
-    print(f\"✓ 'Meeting Input' visible to sounddevice: {d['max_input_channels']} ch in, default sr {int(d['default_samplerate'])} Hz\")
-else:
-    print('✗ Python sounddevice does not see Meeting Input. Restart your terminal and re-run.')
+devs = sd.query_devices()
+mic = next((d for d in devs if d['name'] == 'MacBook Pro Microphone' and d['max_input_channels'] > 0), None)
+bh  = next((d for d in devs if d['name'] == 'BlackHole 2ch' and d['max_input_channels'] > 0), None)
+if not mic:
+    print('✗ MacBook Pro Microphone not visible. Restart your terminal and re-run.')
     sys.exit(1)
+print(f\"✓ Mic visible: {mic['name']} ({mic['max_input_channels']} ch in)\")
+if not bh:
+    print('✗ BlackHole 2ch not visible — reboot if you just installed it.')
+    sys.exit(1)
+print(f\"✓ BlackHole visible: {bh['name']} ({bh['max_input_channels']} ch in)\")
 "
 
 print_section "Done"
