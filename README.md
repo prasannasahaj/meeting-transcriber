@@ -4,45 +4,41 @@ A local, privacy-first meeting transcription tool for macOS. Captures system aud
 
 ## Features
 
-- **Live transcription** — real-time speech-to-text in your terminal as the meeting happens
+- **Record then transcribe** — captures meeting audio to disk during the meeting (minimal CPU/RAM), runs Whisper transcription afterwards (no resource contention with your call)
+- **Live recording indicator** — `● REC 00:04:12 [meter]` status line so you know audio is flowing
 - **Speaker diarization** (opt-in via `--diarize`) — identifies up to 4 speakers, off by default to keep CPU/GPU load light
 - **System audio + mic capture** — records both sides of the conversation (what you hear and what you say) via BlackHole virtual audio loopback
 - **Smart transcript cleanup** — merges fragmented lines into readable speaker-turn paragraphs
 - **Auto-summary** — generates meeting summary with action items using Claude Code
-- **Hallucination filtering** + speech-bounded chunking via Silero VAD
+- **Hallucination filtering** + speech-bounded chunking via Silero VAD (offline pass)
 - **100% local** — all processing happens on-device on Apple Silicon GPU. No data leaves your machine.
 
 ## How It Works
 
 ```
+PHASE 1 — Recording (during the meeting, ~50 MB RAM, no models loaded)
 ┌──────────────────────────────────────────────────────┐
-│  CoreAudio aggregate device  "Meeting Input"          │
-│    ch 0: your mic                                     │
-│    ch 1: BlackHole 2ch  ◀──── system audio from a     │
-│                                Multi-Output Device    │
-│                                                       │
-│  (You set both up once via ./setup_audio.sh —         │
-│   no Swift, no Screen Recording permission, no        │
-│   code signing.)                                      │
+│  recorder.py: open 2 sounddevice InputStreams         │
+│    - mic                                              │
+│    - BlackHole 2ch loopback (system audio)            │
+│  → software-mix, write 16-bit mono WAV @ 16 kHz       │
+│  → live "● REC 00:04:12 [meter]" status line          │
 └──────────────────────┬───────────────────────────────┘
-                       │ sounddevice (PortAudio)
+                       │ Ctrl+C
                        ▼
+PHASE 2 — Transcription (after the meeting, full GPU available)
 ┌──────────────────────────────────────────────────────┐
-│            Python Pipeline (transcriber)              │
-│                                                       │
-│  audio_source → Silero VAD (speech-bounded chunks)    │
-│              → mlx-whisper (ASR)                      │
-│              → Sortformer diarisation (opt-in)        │
-│              → Hallucination filtering                │
-│              → Live terminal display                  │
-│              → Markdown transcript                    │
-│              → WAV file recording                     │
+│  transcriber.py --input-file audio.wav                │
+│    → Silero VAD (speech-bounded chunks)               │
+│    → mlx-whisper                                      │
+│    → Sortformer diarisation (opt-in)                  │
+│    → Hallucination filtering                          │
+│    → Markdown transcript                              │
 └──────────────────────┬───────────────────────────────┘
-                       │ on Ctrl+C
                        ▼
+PHASE 3 — Cleanup + Summary (instant)
 ┌──────────────────────────────────────────────────────┐
-│   Cleanup + Summary (text only, instant)              │
-│   merge speaker turns → claude -p for meeting summary │
+│  merge speaker turns → claude -p for meeting summary  │
 └──────────────────────────────────────────────────────┘
 ```
 
