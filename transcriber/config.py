@@ -2,29 +2,31 @@
 SAMPLE_RATE = 16000
 CHANNELS = 1
 BYTES_PER_SAMPLE = 4  # Float32
-CHUNK_DURATION = 20  # seconds per transcription chunk (20s gives Whisper better context)
-OVERLAP_DURATION = 2  # seconds of overlap between chunks
 
-# Derived
-CHUNK_SAMPLES = SAMPLE_RATE * CHUNK_DURATION
-OVERLAP_SAMPLES = SAMPLE_RATE * OVERLAP_DURATION
-CHUNK_BYTES = CHUNK_SAMPLES * BYTES_PER_SAMPLE
+# Chunking is now driven by Silero VAD (see silero_vad.py): chunks are
+# speech-bounded and variable-length (typically 3-20s, ending on silence).
+# Tunables for the VAD live in VadSession.__init__.
 
 # Model settings
-WHISPER_MODEL = "mlx-community/distil-whisper-large-v3"
-# Fallback for lower memory: "mlx-community/distil-whisper-medium.en"
+WHISPER_MODEL = "mlx-community/distil-whisper-medium.en"
+# Larger (more accurate, ~3x memory): "mlx-community/distil-whisper-large-v3"
+# Smaller (lower memory, faster): "mlx-community/distil-whisper-small.en"
+
+# Live loop: clear Metal GPU cache every N chunks to bound memory growth
+METAL_CACHE_CLEAR_INTERVAL = 5
 
 # Whisper quality settings
 WHISPER_NO_SPEECH_THRESHOLD = 0.6  # Skip segments where P(no_speech) > this
 WHISPER_COMPRESSION_RATIO_THRESHOLD = 2.4  # Skip segments with high compression (hallucination)
 WHISPER_HALLUCINATION_SILENCE_THRESHOLD = 2.0  # Skip if >2s silence in segment (likely hallucination)
 WHISPER_INITIAL_PROMPT_LENGTH = 200  # Max chars from previous text to use as prompt context
-
-# VAD settings
-ENERGY_THRESHOLD = 0.01  # RMS energy threshold for speech detection (fallback)
-WEBRTCVAD_AGGRESSIVENESS = 3  # 0-3, higher = more aggressive filtering (3 = least false positives)
-WEBRTCVAD_FRAME_MS = 30  # Frame size in ms (must be 10, 20, or 30)
-WEBRTCVAD_SPEECH_RATIO = 0.3  # Fraction of frames that must be speech to consider chunk as speech
+# Reject low-confidence segments. mlx-whisper default is -1.0 (very permissive).
+# Stricter values reduce hallucinations on silent / noisy chunks.
+WHISPER_LOGPROB_THRESHOLD = -0.8
+# "-1" tells Whisper to suppress its built-in non-speech token set (punctuation,
+# music symbols, etc.). This is what kills "Thanks for watching" / "♪"-style
+# hallucinations at the decoder rather than via post-hoc regex.
+WHISPER_SUPPRESS_TOKENS = "-1"
 
 # Hallucination filtering
 HALLUCINATION_PATTERNS = [

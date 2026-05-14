@@ -167,18 +167,24 @@ def run_diarization(audio_path: str) -> list:
     return segments
 
 
+_ENERGY_SILENCE_THRESHOLD = 0.01
+
+
 def _find_silence_split_wav(audio_path: str, start_frame: int, end_frame: int,
                              framerate: int, sample_width: int, n_channels: int) -> int | None:
-    """Find a silence gap in a region of the WAV file for smart chunking."""
+    """Find a silence gap in a region of the WAV file for smart chunking.
+
+    Simple energy-based search: scans the region for the lowest-energy 500 ms
+    window and returns its midpoint. Good enough for offline chunk boundaries;
+    the live pipeline uses Silero VAD via silero_vad.py instead.
+    """
     import wave
-    from vad import find_silence_split
 
     with wave.open(audio_path, "rb") as wf:
         wf.setpos(start_frame)
         frames_to_read = end_frame - start_frame
         raw_data = wf.readframes(frames_to_read)
 
-    # Convert to Float32 mono for VAD
     if sample_width == 2:
         samples = np.frombuffer(raw_data, dtype=np.int16).astype(np.float32) / 32768.0
     elif sample_width == 4:
@@ -189,10 +195,25 @@ def _find_silence_split_wav(audio_path: str, start_frame: int, end_frame: int,
     if n_channels > 1:
         samples = samples.reshape(-1, n_channels).mean(axis=1)
 
-    split_sample = find_silence_split(samples, min_silence_ms=500)
-    if split_sample is not None:
-        return start_frame + split_sample
-    return None
+    window = int(framerate * 0.5)  # 500 ms
+    step = int(framerate * 0.03)   # 30 ms
+    if len(samples) < window:
+        return None
+
+    best_pos = None
+    best_energy = float("inf")
+    # Search the last 30% of the region.
+    scan_start = int(len(samples) * 0.7)
+    for pos in range(scan_start, len(samples) - window, step):
+        segment = samples[pos:pos + window]
+        energy = float(np.sqrt(np.mean(segment * segment)))
+        if energy < _ENERGY_SILENCE_THRESHOLD and energy < best_energy:
+            best_energy = energy
+            best_pos = pos + window // 2
+
+    if best_pos is None:
+        return None
+    return start_frame + best_pos
 
 
 def run_transcription(audio_path: str, model: str) -> list:

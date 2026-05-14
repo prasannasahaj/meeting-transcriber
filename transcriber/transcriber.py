@@ -2,20 +2,20 @@
 """Live meeting transcription pipeline using mlx-whisper with speaker diarization.
 
 Reads raw PCM Float32 audio from stdin (piped from Swift AudioCapture CLI),
-transcribes in 10-second chunks with 1-second overlap, identifies speakers
-using Sortformer diarization, and outputs timestamped speaker-labeled text
-to terminal and markdown file.
+runs it through Silero VAD to extract speech-bounded chunks (variable
+length, typically 3-20s, ending on natural silence), transcribes each
+chunk with mlx-whisper, identifies speakers using Sortformer diarization
+(opt-in), and outputs timestamped speaker-labeled text to terminal and
+a markdown file.
 """
 
 import argparse
 import os
 import re
 import signal
-import struct
 import sys
 import tempfile
 import threading
-import time
 import wave
 
 import numpy as np
@@ -26,13 +26,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import (
     SAMPLE_RATE,
     CHANNELS,
-    CHUNK_DURATION,
-    CHUNK_SAMPLES,
-    OVERLAP_DURATION,
-    OVERLAP_SAMPLES,
     WHISPER_MODEL,
-    ENERGY_THRESHOLD,
     MEMORY_WARNING_GB,
+    METAL_CACHE_CLEAR_INTERVAL,
     HALLUCINATION_PATTERNS,
     HALLUCINATION_REPEAT_THRESHOLD,
     HALLUCINATION_MIN_LENGTH,
@@ -40,11 +36,12 @@ from config import (
     WHISPER_COMPRESSION_RATIO_THRESHOLD,
     WHISPER_HALLUCINATION_SILENCE_THRESHOLD,
     WHISPER_INITIAL_PROMPT_LENGTH,
+    WHISPER_LOGPROB_THRESHOLD,
+    WHISPER_SUPPRESS_TOKENS,
 )
 from audio_reader import AudioBuffer
-from vad import has_speech
 from display import Display
-from diarizer import Diarizer, DiarizationResult
+from diarizer import Diarizer
 
 
 def parse_args():
@@ -53,8 +50,8 @@ def parse_args():
     parser.add_argument("--meeting-name", type=str, default="Meeting", help="Meeting name for transcript header")
     parser.add_argument("--input-file", type=str, default=None, help="Read from WAV file instead of stdin (test mode)")
     parser.add_argument("--model", type=str, default=WHISPER_MODEL, help="Whisper model to use")
-    parser.add_argument("--energy-threshold", type=float, default=ENERGY_THRESHOLD, help="VAD energy threshold")
-    parser.add_argument("--no-diarize", action="store_true", help="Disable speaker diarization")
+    parser.add_argument("--diarize", action="store_true", help="Enable speaker diarization (loads ~200MB model, extra GPU load)")
+    parser.add_argument("--no-diarize", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-save-audio", action="store_true", help="Don't save raw audio for post-processing")
     return parser.parse_args()
 
@@ -233,76 +230,6 @@ class SpeakerConsistencyTracker:
         return self._mapping.get(raw_speaker, raw_speaker)
 
 
-class Deduplicator:
-    """Removes overlapping text between consecutive transcription chunks."""
-
-    def __init__(self):
-        self._prev_texts: list[str] = []  # last N segment texts for overlap checking
-        self._max_history = 3
-
-    def deduplicate(self, new_text: str) -> str:
-        if not self._prev_texts or not new_text:
-            self._prev_texts.append(new_text)
-            if len(self._prev_texts) > self._max_history:
-                self._prev_texts.pop(0)
-            return new_text
-
-        # Check against last few segments (not just the most recent)
-        for prev_text in reversed(self._prev_texts):
-            result = self._try_char_dedup(prev_text, new_text)
-            if result is not None:
-                self._prev_texts.append(new_text)
-                if len(self._prev_texts) > self._max_history:
-                    self._prev_texts.pop(0)
-                return result
-
-            result = self._try_word_dedup(prev_text, new_text)
-            if result is not None:
-                self._prev_texts.append(new_text)
-                if len(self._prev_texts) > self._max_history:
-                    self._prev_texts.pop(0)
-                return result
-
-        # No overlap found, keep full text
-        self._prev_texts.append(new_text)
-        if len(self._prev_texts) > self._max_history:
-            self._prev_texts.pop(0)
-        return new_text
-
-    def _try_char_dedup(self, prev_text: str, new_text: str) -> str | None:
-        """Compare last 60 chars of previous with prefix of new text."""
-        tail = prev_text[-60:].strip().lower()
-        if len(tail) < 10:
-            return None
-
-        new_lower = new_text.lower()
-        for length in range(len(tail), 9, -1):
-            suffix = tail[-length:]
-            idx = new_lower.find(suffix)
-            if idx != -1:
-                after = new_text[idx + length:].strip()
-                return after if after else None
-        return None
-
-    def _try_word_dedup(self, prev_text: str, new_text: str) -> str | None:
-        """Compare last 8 words of previous with first words of new text."""
-        prev_words = prev_text.split()
-        new_words = new_text.split()
-
-        if len(prev_words) < 3 or len(new_words) < 3:
-            return None
-
-        tail_words = prev_words[-8:]
-
-        for start_len in range(min(8, len(tail_words)), 1, -1):
-            tail_seq = " ".join(tail_words[-start_len:]).lower()
-            new_prefix_words = " ".join(new_words[:start_len]).lower()
-            if tail_seq == new_prefix_words:
-                after = " ".join(new_words[start_len:])
-                return after if after else None
-        return None
-
-
 def check_memory():
     """Check memory usage and warn if too high."""
     try:
@@ -354,9 +281,9 @@ def main():
     )
     audio_buffer.start_reader()
 
-    # Load the diarization model
+    # Load the diarization model (opt-in: off by default to reduce CPU/GPU load)
     diarizer = None
-    if not args.no_diarize:
+    if args.diarize:
         display.status("Loading diarization model...")
         diarizer = Diarizer()
         try:
@@ -381,55 +308,48 @@ def main():
         os.unlink(warmup_path)
     display.status("Models loaded. Listening...")
 
-    # Main transcription loop
-    dedup = Deduplicator()
+    # Main transcription loop — driven by speech-bounded chunks from Silero VAD.
     hallucination_filter = HallucinationFilter()
     speaker_tracker = SpeakerConsistencyTracker()
     previous_text = ""  # Rolling context for Whisper prompt conditioning
     chunk_index = 0
-    memory_check_interval = 15  # Check memory every 15 chunks (~5 min at 20s chunks)
+    memory_check_interval = 15
 
-    while not shutdown_event.is_set():
-        chunk = audio_buffer.pop_chunk()
-        if chunk is None:
-            if audio_buffer.is_eof:
-                break
-            # Not enough data yet — wait a bit
-            time.sleep(0.5)
-            continue
+    for speech_chunk in audio_buffer.speech_chunks():
+        chunk_offset = speech_chunk.start_seconds
 
-        # VAD check
-        if not has_speech(chunk, threshold=args.energy_threshold):
-            chunk_index += 1
-            continue
-
-        # Calculate timestamp offset for this chunk
-        chunk_offset = chunk_index * (CHUNK_DURATION - OVERLAP_DURATION)
-
-        # Speaker diarization
+        # Speaker diarization on the same speech-bounded chunk.
         diar_result = None
         if diarizer is not None:
             try:
-                diar_result = diarizer.process_chunk(chunk, sample_rate=SAMPLE_RATE)
-                speaker_tracker.stabilize(diar_result, chunk_overlap_seconds=float(OVERLAP_DURATION))
+                diar_result = diarizer.process_chunk(speech_chunk.samples, sample_rate=SAMPLE_RATE)
+                # No fixed overlap any more — the VAD chooses chunk boundaries
+                # on silence, so chunks are essentially non-overlapping. We pass
+                # a small overlap for the stabilizer's matching heuristic.
+                speaker_tracker.stabilize(diar_result, chunk_overlap_seconds=0.5)
             except Exception as e:
                 display.status(f"Diarization error: {e}")
 
-        # Build initial_prompt from previous transcription for continuity
+        # Build initial_prompt from previous transcription for continuity.
         initial_prompt = previous_text[-WHISPER_INITIAL_PROMPT_LENGTH:] if previous_text else None
 
-        # Write to temp WAV and transcribe
-        wav_path = samples_to_wav_tempfile(chunk)
+        wav_path = samples_to_wav_tempfile(speech_chunk.samples)
         try:
             result = mlx_whisper.transcribe(
                 wav_path,
                 path_or_hf_repo=args.model,
                 language="en",
                 initial_prompt=initial_prompt,
-                condition_on_previous_text=True,
+                # condition_on_previous_text=True causes hallucination cascades:
+                # once Whisper hallucinates once, feeding that back as decoder
+                # context amplifies the same hallucination in later chunks.
+                # Keep continuity via initial_prompt only.
+                condition_on_previous_text=False,
                 no_speech_threshold=WHISPER_NO_SPEECH_THRESHOLD,
                 compression_ratio_threshold=WHISPER_COMPRESSION_RATIO_THRESHOLD,
+                logprob_threshold=WHISPER_LOGPROB_THRESHOLD,
                 hallucination_silence_threshold=WHISPER_HALLUCINATION_SILENCE_THRESHOLD,
+                suppress_tokens=WHISPER_SUPPRESS_TOKENS,
             )
             segments = result.get("segments", [])
         except Exception as e:
@@ -438,91 +358,41 @@ def main():
         finally:
             os.unlink(wav_path)
 
-        # Output each segment separately for natural sentence breaks
         chunk_text_parts = []
         for seg in segments:
             text = seg.get("text", "").strip()
             if not text:
                 continue
-
-            # Filter hallucinations
             if hallucination_filter.is_hallucination(text):
                 continue
 
-            # Deduplicate overlap (first segment of chunk may overlap with previous chunk)
-            deduped = dedup.deduplicate(text)
-            if not deduped:
-                continue
-
-            # Calculate absolute timestamp from chunk offset + segment start
+            # Chunk boundaries are silence-aligned, so no boundary dedup needed.
             seg_offset = chunk_offset + seg.get("start", 0.0)
 
-            # Get speaker for this specific segment's time range, using stable IDs
             speaker = None
             if diar_result is not None:
                 raw_speaker = diar_result.speaker_at(seg.get("start", 0.0), seg.get("end", 0.0))
                 speaker = speaker_tracker.map_speaker(raw_speaker)
 
-            display.show(deduped, offset_seconds=seg_offset, speaker=speaker)
-            chunk_text_parts.append(deduped)
+            display.show(text, offset_seconds=seg_offset, speaker=speaker)
+            chunk_text_parts.append(text)
 
-        # Update rolling context for next chunk's prompt
         if chunk_text_parts:
             previous_text = " ".join(chunk_text_parts)
 
         chunk_index += 1
 
-        # Periodic memory check
-        if chunk_index % memory_check_interval == 0:
-            check_memory()
-
-    # Final flush: transcribe any remaining audio
-    display.status("Flushing remaining audio...")
-    remaining = audio_buffer.pop_remaining()
-    if remaining is not None and has_speech(remaining, threshold=args.energy_threshold):
-        chunk_offset = chunk_index * (CHUNK_DURATION - OVERLAP_DURATION)
-
-        diar_result = None
-        if diarizer is not None:
+        if chunk_index % METAL_CACHE_CLEAR_INTERVAL == 0:
             try:
-                diar_result = diarizer.process_chunk(remaining, sample_rate=SAMPLE_RATE)
-                speaker_tracker.stabilize(diar_result, chunk_overlap_seconds=float(OVERLAP_DURATION))
+                import mlx.core as mx
+                mx.metal.clear_cache()
             except Exception:
                 pass
 
-        initial_prompt = previous_text[-WHISPER_INITIAL_PROMPT_LENGTH:] if previous_text else None
-        wav_path = samples_to_wav_tempfile(remaining)
-        try:
-            result = mlx_whisper.transcribe(
-                wav_path,
-                path_or_hf_repo=args.model,
-                language="en",
-                initial_prompt=initial_prompt,
-                condition_on_previous_text=True,
-                no_speech_threshold=WHISPER_NO_SPEECH_THRESHOLD,
-                compression_ratio_threshold=WHISPER_COMPRESSION_RATIO_THRESHOLD,
-                hallucination_silence_threshold=WHISPER_HALLUCINATION_SILENCE_THRESHOLD,
-            )
-            for seg in result.get("segments", []):
-                text = seg.get("text", "").strip()
-                if not text:
-                    continue
-                if hallucination_filter.is_hallucination(text):
-                    continue
-                deduped = dedup.deduplicate(text)
-                if not deduped:
-                    continue
-                seg_offset = chunk_offset + seg.get("start", 0.0)
-                speaker = None
-                if diar_result is not None:
-                    raw_speaker = diar_result.speaker_at(seg.get("start", 0.0), seg.get("end", 0.0))
-                    speaker = speaker_tracker.map_speaker(raw_speaker)
-                display.show(deduped, offset_seconds=seg_offset, speaker=speaker)
-        except Exception as e:
-            display.status(f"Final transcription error: {e}")
-        finally:
-            os.unlink(wav_path)
+        if chunk_index % memory_check_interval == 0:
+            check_memory()
 
+    display.status("Done.")
     display.close()
     audio_buffer.close()
 

@@ -1,48 +1,92 @@
+"""Audio buffer that streams stdin/file → Silero VAD → speech-bounded chunks.
+
+The reader thread continuously pulls PCM Float32 audio off stdin (or a
+file in test mode) and feeds it through a VadSession. Whenever the
+session emits a SpeechChunk (a complete utterance bounded by silence),
+it goes onto a queue that the transcription loop drains.
+
+Optionally also writes a copy of the raw audio to a WAV file.
+"""
+
+from __future__ import annotations
+
+import queue
 import sys
 import threading
-import struct
+from typing import Iterator
 
 import numpy as np
 
-from config import SAMPLE_RATE, BYTES_PER_SAMPLE, CHUNK_SAMPLES, OVERLAP_SAMPLES
+from config import BYTES_PER_SAMPLE, SAMPLE_RATE
+from silero_vad import SpeechChunk, VadSession
 
 
 class AudioBuffer:
-    """Thread-safe audio buffer that reads PCM Float32 from stdin.
+    """Threaded reader that emits speech-bounded SpeechChunks."""
 
-    The reader thread continuously reads from stdin and appends to the buffer.
-    The main thread pops chunks for transcription, retaining overlap for continuity.
-    Optionally saves all incoming audio to a WAV file for post-processing.
-    """
-
-    def __init__(self, input_file=None, shutdown_event=None, save_audio_path=None):
-        self._lock = threading.Lock()
-        self._buffer = bytearray()
+    def __init__(
+        self,
+        input_file=None,
+        shutdown_event: threading.Event | None = None,
+        save_audio_path: str | None = None,
+    ):
         self._input_file = input_file
         self._shutdown_event = shutdown_event or threading.Event()
         self._eof = threading.Event()
-        self._reader_thread = None
+        self._reader_thread: threading.Thread | None = None
+
         self._save_path = save_audio_path
         self._audio_file = None
-        self._total_samples = 0
 
-    def start_reader(self):
-        """Start the background reader thread."""
+        self._vad = VadSession()
+        # Bounded queue so a slow consumer doesn't blow memory.
+        self._chunk_queue: queue.Queue[SpeechChunk | None] = queue.Queue(maxsize=16)
+
+    # ---- Lifecycle ----
+
+    def start_reader(self) -> None:
         if self._save_path:
             import wave as _wave
             self._audio_file = _wave.open(self._save_path, "wb")
             self._audio_file.setnchannels(1)
-            self._audio_file.setsampwidth(2)  # 16-bit WAV
+            self._audio_file.setsampwidth(2)
             self._audio_file.setframerate(SAMPLE_RATE)
+
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
         self._reader_thread.start()
+
+    def close(self) -> None:
+        self._close_audio_file()
 
     @property
     def is_eof(self) -> bool:
         return self._eof.is_set()
 
-    def _read_loop(self):
-        """Read PCM data from stdin or file into the buffer."""
+    # ---- Consumer API ----
+
+    def speech_chunks(self) -> Iterator[SpeechChunk]:
+        """Yield SpeechChunks as the reader produces them.
+
+        Stops when EOF + queue drained, or shutdown_event is set.
+        """
+        while True:
+            if self._shutdown_event.is_set() and self._chunk_queue.empty():
+                return
+            try:
+                item = self._chunk_queue.get(timeout=0.2)
+            except queue.Empty:
+                if self._eof.is_set() and self._chunk_queue.empty():
+                    return
+                continue
+
+            if item is None:
+                # Reader signalled EOF / flush complete.
+                return
+            yield item
+
+    # ---- Internal ----
+
+    def _read_loop(self) -> None:
         source = self._input_file or sys.stdin.buffer
         read_size = SAMPLE_RATE * BYTES_PER_SAMPLE  # 1 second of audio per read
 
@@ -50,77 +94,53 @@ class AudioBuffer:
             while not self._shutdown_event.is_set():
                 data = source.read(read_size)
                 if not data:
-                    # EOF — pipe closed or file ended
-                    self._eof.set()
-                    if not self._shutdown_event.is_set():
-                        self._shutdown_event.set()
                     break
-                # Save raw audio to WAV file if enabled
+
+                samples = np.frombuffer(data, dtype=np.float32)
+
+                # Save WAV copy if requested.
                 if self._audio_file:
-                    samples = np.frombuffer(data, dtype=np.float32)
                     int16 = (samples * 32767).clip(-32768, 32767).astype(np.int16)
                     self._audio_file.writeframes(int16.tobytes())
-                    self._total_samples += len(samples)
 
-                with self._lock:
-                    self._buffer.extend(data)
+                # Feed VAD; enqueue any completed speech chunks.
+                for chunk in self._vad.process(samples):
+                    self._enqueue(chunk)
         except Exception:
+            # Best-effort: ensure consumer wakes up.
+            pass
+        finally:
+            # Flush any in-progress speech.
+            try:
+                for chunk in self._vad.finish():
+                    self._enqueue(chunk)
+            except Exception:
+                pass
+
             self._eof.set()
             if not self._shutdown_event.is_set():
                 self._shutdown_event.set()
-        finally:
+            # Sentinel so consumers blocked on the queue can exit promptly.
+            try:
+                self._chunk_queue.put_nowait(None)
+            except queue.Full:
+                pass
             self._close_audio_file()
 
-    def _close_audio_file(self):
+    def _enqueue(self, chunk: SpeechChunk) -> None:
+        # If the consumer is way behind, block briefly to apply back-pressure.
+        # But if shutting down, drop the chunk.
+        while not self._shutdown_event.is_set():
+            try:
+                self._chunk_queue.put(chunk, timeout=0.5)
+                return
+            except queue.Full:
+                continue
+
+    def _close_audio_file(self) -> None:
         if self._audio_file:
             try:
                 self._audio_file.close()
             except Exception:
                 pass
             self._audio_file = None
-
-    def close(self):
-        """Close the audio save file."""
-        self._close_audio_file()
-
-    def available_samples(self) -> int:
-        """Number of complete Float32 samples available."""
-        with self._lock:
-            return len(self._buffer) // BYTES_PER_SAMPLE
-
-    def pop_chunk(self) -> np.ndarray | None:
-        """Pop a chunk of audio for transcription.
-
-        Returns a numpy array of Float32 samples (CHUNK_SAMPLES long),
-        retaining the last OVERLAP_SAMPLES for the next chunk.
-        Returns None if not enough data is available.
-        """
-        with self._lock:
-            available = len(self._buffer) // BYTES_PER_SAMPLE
-            if available < CHUNK_SAMPLES:
-                return None
-
-            # Extract chunk
-            chunk_bytes = CHUNK_SAMPLES * BYTES_PER_SAMPLE
-            chunk_data = bytes(self._buffer[:chunk_bytes])
-
-            # Retain overlap for next chunk
-            retain_bytes = OVERLAP_SAMPLES * BYTES_PER_SAMPLE
-            self._buffer = self._buffer[chunk_bytes - retain_bytes:]
-
-        # Convert to numpy Float32 array
-        samples = np.frombuffer(chunk_data, dtype=np.float32)
-        return samples
-
-    def pop_remaining(self) -> np.ndarray | None:
-        """Pop all remaining audio (for final flush on shutdown)."""
-        with self._lock:
-            if len(self._buffer) < BYTES_PER_SAMPLE:
-                return None
-            # Align to sample boundary
-            n_samples = len(self._buffer) // BYTES_PER_SAMPLE
-            chunk_data = bytes(self._buffer[: n_samples * BYTES_PER_SAMPLE])
-            self._buffer.clear()
-
-        samples = np.frombuffer(chunk_data, dtype=np.float32)
-        return samples if len(samples) > 0 else None

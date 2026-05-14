@@ -5,7 +5,7 @@ A local, privacy-first meeting transcription tool for macOS. Captures system aud
 ## Features
 
 - **Live transcription** — real-time speech-to-text displayed in your terminal as the meeting happens
-- **Speaker diarization** — identifies up to 4 speakers with color-coded labels, stabilized across chunks
+- **Speaker diarization** (opt-in via `--diarize`) — identifies up to 4 speakers with color-coded labels, stabilized across chunks. Off by default to keep CPU/GPU load light.
 - **System audio + mic capture** — records both sides of the conversation (what you hear and what you say) using ScreenCaptureKit and AVAudioEngine
 - **Sentence-level output** — each sentence appears on its own line with a precise timestamp
 - **Smart transcript cleanup** — automatically merges fragmented lines into readable speaker-turn paragraphs (instant, no models)
@@ -181,11 +181,11 @@ uv run --project transcriber python transcriber/transcriber.py \
   --output transcript.md
 ```
 
-**Disable speaker diarization:**
+**Enable speaker diarization (off by default to reduce CPU/GPU load):**
 ```bash
 ./AudioCapture/.build/release/AudioCapture --output stdout 2>/dev/null | \
   uv run --project transcriber python transcriber/transcriber.py \
-    --no-diarize --output transcript.md
+    --diarize --output transcript.md
 ```
 
 **Don't save audio (saves disk space):**
@@ -224,9 +224,9 @@ uv run --project transcriber python transcriber/transcriber.py \
 | `--output <path>` | none | Transcript output file (.md) |
 | `--meeting-name <name>` | "Meeting" | Meeting name for header |
 | `--input-file <path>` | stdin | Read WAV file instead of stdin |
-| `--model <id>` | `mlx-community/distil-whisper-large-v3` | Whisper model |
+| `--model <id>` | `mlx-community/distil-whisper-medium.en` | Whisper model (use `distil-whisper-large-v3` for higher accuracy on 16GB+ machines) |
 | `--energy-threshold <f>` | `0.01` | VAD sensitivity (lower = more sensitive) |
-| `--no-diarize` | — | Disable speaker identification |
+| `--diarize` | — | Enable speaker identification (off by default; adds ~200MB model + extra GPU load) |
 | `--no-save-audio` | — | Don't save audio WAV file |
 
 ### cleanup_transcript.py (Python)
@@ -241,8 +241,9 @@ uv run --project transcriber python transcriber/transcriber.py \
 
 | Model | Purpose | Size | Source |
 |-------|---------|------|--------|
-| [distil-whisper-large-v3](https://huggingface.co/mlx-community/distil-whisper-large-v3) | Speech-to-text | ~1.5 GB | MLX Community |
-| [Sortformer v2.1](https://huggingface.co/mlx-community/diar_streaming_sortformer_4spk-v2.1-fp16) | Speaker diarization | ~200 MB | MLX Community (NVIDIA) |
+| [distil-whisper-medium.en](https://huggingface.co/mlx-community/distil-whisper-medium.en) | Speech-to-text (default) | ~500 MB | MLX Community |
+| [distil-whisper-large-v3](https://huggingface.co/mlx-community/distil-whisper-large-v3) | Speech-to-text (opt-in via `--model`) | ~1.5 GB | MLX Community |
+| [Sortformer v2.1](https://huggingface.co/mlx-community/diar_streaming_sortformer_4spk-v2.1-fp16) | Speaker diarization (opt-in via `--diarize`) | ~200 MB | MLX Community (NVIDIA) |
 
 Both models run locally on Apple Silicon GPU via [MLX](https://github.com/ml-explore/mlx). Models are downloaded automatically on first run and cached in `~/.cache/huggingface/`.
 
@@ -298,8 +299,8 @@ meeting-assistant/
 
 **High memory usage**
 - The transcriber monitors memory and warns above 12 GB
-- Use `--no-diarize` to skip the diarization model (~1-2 GB savings)
-- Use the smaller Whisper model: `--model mlx-community/distil-whisper-medium.en`
+- Diarization is off by default; only pass `--diarize` if you need speaker labels
+- Use an even smaller Whisper model: `--model mlx-community/distil-whisper-small.en`
 
 ## License
 
