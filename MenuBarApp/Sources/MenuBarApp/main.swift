@@ -157,17 +157,19 @@ final class RecordingController: ObservableObject {
     private var startedAt: Date?
     private var elapsedTimer: Timer?
 
-    // Path constants
+    // Path constants — resolved in this order:
+    //   1. $MEETING_TRANSCRIBER_ROOT environment variable (highest priority)
+    //   2. `MeetingTranscriberRepoRoot` key in the .app's Info.plist
+    //   3. Walk up from the executable (works for `swift build` runs from MenuBarApp/.build)
     private let repoRoot: URL = {
-        // Walk up from the executable to find the repo root containing run.sh.
-        // For Phase 1 we assume the binary runs from MenuBarApp/.build/...
-        // and the repo root is two levels up. Override with $MEETING_TRANSCRIBER_ROOT.
         if let envPath = ProcessInfo.processInfo.environment["MEETING_TRANSCRIBER_ROOT"] {
             return URL(fileURLWithPath: envPath)
         }
+        if let plistPath = Bundle.main.object(forInfoDictionaryKey: "MeetingTranscriberRepoRoot") as? String,
+           !plistPath.isEmpty {
+            return URL(fileURLWithPath: plistPath)
+        }
         let exe = Bundle.main.bundleURL
-        // .build/release/MeetingTranscriber → repo/MenuBarApp/.build/release/Exe
-        // walk up 4 to land at repo root.
         return exe
             .deletingLastPathComponent()  // release/
             .deletingLastPathComponent()  // .build/
@@ -193,7 +195,7 @@ final class RecordingController: ObservableObject {
         guard state == .idle else { return }
 
         guard FileManager.default.fileExists(atPath: runScript.path) else {
-            statusLine = "run.sh not found at \(runScript.path)"
+            statusLine = "run.sh not found at \(runScript.path) — set MEETING_TRANSCRIBER_ROOT or rebuild the .app with build_app.sh"
             return
         }
 

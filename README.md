@@ -113,15 +113,18 @@ That's it. The first run will download the AI models (~1.5GB for Whisper, ~200MB
 
 ### Menu Bar App (recommended)
 
-For one-click start/stop without a terminal, build the menu-bar app:
+For one-click start/stop without a terminal, build and install the menu-bar app to `~/Applications`:
 
 ```bash
-# Build (first time only)
-cd MenuBarApp && swift build -c release && cd ..
-
-# Launch — adds a mic icon to your menu bar
-./MenuBarApp/.build/release/MeetingTranscriber &
+# Build + install to ~/Applications/MeetingTranscriber.app
+./MenuBarApp/build_app.sh --install
 ```
+
+Then launch it any of the usual Mac ways:
+
+- **Spotlight**: `⌘Space` → type "Meeting Transcriber"
+- **Launchpad** or **Finder** → `~/Applications/MeetingTranscriber.app`
+- **Login Items**: System Settings → General → Login Items → add the `.app` to launch on boot
 
 You'll see a microphone icon in the top-right menu bar. Click it for:
 - **Meeting name** — text field (defaults to `meeting-YYYYMMDD-HHMMSS`)
@@ -130,7 +133,16 @@ You'll see a microphone icon in the top-right menu bar. Click it for:
 - **Stop and save** — graceful shutdown, runs cleanup + summary
 - **Recent transcripts** — last 5 transcripts; click to open in your default markdown viewer
 
-The menu-bar app launches `run.sh` under the hood, so `uv`, `ffmpeg`, and the AudioCapture binary still need to be installed (see Prerequisites). Permissions (Screen Recording, Microphone) are granted to the menu-bar app the first time you record. To launch on login, drag the binary into **System Settings → General → Login Items**.
+The menu-bar app launches `run.sh` under the hood, so `uv`, `ffmpeg`, and the AudioCapture binary still need to be installed (see Prerequisites). Permissions (Screen Recording, Microphone) are granted to the `.app` the first time you record.
+
+The repo path is baked into the `.app`'s `Info.plist` at build time. If you move the repo, re-run `./MenuBarApp/build_app.sh --install`, or override at runtime with `MEETING_TRANSCRIBER_ROOT=/new/path open ~/Applications/MeetingTranscriber.app`.
+
+For dev iteration, you can also run the binary directly without installing:
+
+```bash
+./MenuBarApp/build_app.sh           # build only, no install
+./MenuBarApp/.build/release/MeetingTranscriber &
+```
 
 ### CLI (basic usage)
 
