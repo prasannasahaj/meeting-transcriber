@@ -69,15 +69,14 @@ Just one: **Microphone** access for your terminal app (Terminal, iTerm, Warp…)
 git clone <repo-url>
 cd meeting-transcriber
 
-# 2. One-time audio setup (installs BlackHole, walks you through
-#    creating the aggregate + multi-output devices in Audio MIDI Setup)
+# 2. One-time audio setup (installs BlackHole + SwitchAudioSource and
+#    walks you through creating the aggregate + multi-output devices in
+#    Audio MIDI Setup)
 ./setup_audio.sh
 
-# 3. Before a meeting: System Settings → Sound → Output →
-#    "Speakers + BlackHole" (so meeting audio is routed to BlackHole AND
-#    your speakers)
-
-# 4. Record
+# 3. Record. run.sh automatically flips Output to "Speakers + BlackHole"
+#    for the meeting and restores your previous device on exit, so
+#    BlackHole isn't in your audio path the rest of the time.
 ./run.sh my-meeting
 ```
 
@@ -241,7 +240,10 @@ meeting-transcriber/
 - Use `--list-devices` to confirm what your Mac can see.
 
 **Transcript only has my voice, not the other meeting participants**
-- System audio isn't being routed through BlackHole. In System Settings → Sound → Output, select **"Speakers + BlackHole"** before joining the meeting.
+- System audio isn't being routed through BlackHole. `run.sh` normally flips Output for you, but if you stopped it with `kill -9` instead of Ctrl+C the toggle may not have run. Try `./record-mode.sh status` to check, or manually set Output to "Speakers + BlackHole" in System Settings.
+
+**My audio is going through BlackHole even when I'm not recording**
+- `run.sh` should restore your previous output device on Ctrl+C. If it didn't, run `./record-mode.sh off` to restore it manually.
 
 **"No module named 'mlx_audio.vad'"**
 - The diarization module requires the git version of mlx-audio. Run: `cd transcriber && uv sync`

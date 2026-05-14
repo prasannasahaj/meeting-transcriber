@@ -13,6 +13,20 @@ echo "Audio will be saved to: $TRANSCRIPT_DIR/audio.wav"
 echo "Press Ctrl+C to stop."
 echo ""
 
+# Flip Sound Output to the BlackHole multi-output device just for the
+# duration of this recording, then restore the user's previous device
+# on exit (even on Ctrl+C). Skipped silently if record-mode.sh or
+# SwitchAudioSource isn't available — falls back to manual mode where
+# the user is expected to have set Output themselves.
+RECORD_MODE_TOGGLED=false
+if [ -x "$SCRIPT_DIR/record-mode.sh" ] && command -v SwitchAudioSource >/dev/null 2>&1; then
+    if "$SCRIPT_DIR/record-mode.sh" on; then
+        RECORD_MODE_TOGGLED=true
+        # Restore the previous output device no matter how we exit.
+        trap '"$SCRIPT_DIR/record-mode.sh" off >/dev/null 2>&1 || true' EXIT INT TERM
+    fi
+fi
+
 # Run live transcription directly via Python.
 # sounddevice (PortAudio) reads from the BlackHole aggregate device
 # created by ./setup_audio.sh, so we no longer need a separate Swift

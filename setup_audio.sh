@@ -44,6 +44,15 @@ else
     exit 0
 fi
 
+# ---- 2b. Install SwitchAudioSource so run.sh can auto-toggle output ----
+print_section "Installing SwitchAudioSource (for auto Output toggling)"
+if brew list switchaudio-osx >/dev/null 2>&1; then
+    echo "✓ switchaudio-osx already installed."
+else
+    brew install switchaudio-osx
+    echo "✓ switchaudio-osx installed."
+fi
+
 # ---- 3. Check that BlackHole is actually loaded ----
 print_section "Checking BlackHole driver"
 if ! system_profiler SPAudioDataType 2>/dev/null | grep -q "BlackHole 2ch"; then
@@ -126,8 +135,14 @@ print_section "Done"
 cat <<'DONE'
 You're set up. To record a meeting:
 
-  1. System Settings → Sound → Output → 'Speakers + BlackHole'
-  2. ./run.sh my-meeting-name
-  3. Talk + have a meeting. Ctrl+C to stop.
-  4. Switch Output back to 'MacBook Pro Speakers' afterwards.
+  ./run.sh my-meeting-name
+
+That's it. run.sh automatically flips Sound Output to 'Speakers + BlackHole'
+when recording starts and restores your previous output device when you
+Ctrl+C, so BlackHole isn't in your audio path the rest of the time.
+
+If you need to flip manually:
+  ./record-mode.sh on      # switch to capture device
+  ./record-mode.sh off     # restore previous device
+  ./record-mode.sh status  # show current state
 DONE
