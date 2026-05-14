@@ -260,9 +260,62 @@ final class RecordingController: ObservableObject {
 
     func stop() {
         guard state == .recording, let proc = process else { return }
-        // SIGINT triggers the graceful shutdown path in transcriber.py (same as Ctrl+C).
-        kill(proc.processIdentifier, SIGINT)
+        let rootPid = proc.processIdentifier
+
+        // /bin/bash on macOS doesn't reliably forward signals from a non-terminal
+        // parent to its pipeline children, so signalling only the bash PID leaves
+        // AudioCapture + python orphaned and bash blocked in `wait`. Walk the
+        // descendant tree and SIGINT every PID directly.
+        let pids = [rootPid] + descendantPIDs(of: rootPid)
+        for pid in pids {
+            kill(pid, SIGINT)
+        }
         statusLine = "Stopping… (running cleanup + summary)"
+
+        // Safety net: if the pipeline hasn't exited within 30 s, force-kill it.
+        // 30 s leaves enough time for the post-meeting `claude -p` summary call.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in
+                guard self.state == .recording, let p = self.process else { return }
+                let stragglers = [p.processIdentifier] + Self.descendantPIDs(of: p.processIdentifier)
+                for pid in stragglers { kill(pid, SIGKILL) }
+                self.statusLine = "Force-stopped after timeout."
+            }
+        }
+    }
+
+    /// Return every transitive descendant PID of `root` (parent first, then deeper).
+    /// Uses `pgrep -P` to walk the tree without depending on /proc.
+    static func descendantPIDs(of root: pid_t) -> [pid_t] {
+        var result: [pid_t] = []
+        var frontier: [pid_t] = [root]
+        while let parent = frontier.popLast() {
+            let kids = childrenOf(parent)
+            result.append(contentsOf: kids)
+            frontier.append(contentsOf: kids)
+        }
+        return result
+    }
+
+    private static func childrenOf(_ parent: pid_t) -> [pid_t] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-P", String(parent)]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return [] }
+        p.waitUntilExit()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        guard let s = String(data: data, encoding: .utf8) else { return [] }
+        return s.split(whereSeparator: \.isNewline)
+            .compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
+    }
+
+    /// Instance shim so `stop()` can use the static helper without the type prefix.
+    private func descendantPIDs(of root: pid_t) -> [pid_t] {
+        Self.descendantPIDs(of: root)
     }
 
     private func handleProcessExit() {
