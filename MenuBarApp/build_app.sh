@@ -45,6 +45,23 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 
 cp "$BINARY" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
+# Bundle the AudioCapture helper. macOS attributes Screen Recording +
+# Microphone permissions to the binary that actually requests them, so we
+# ship AudioCapture INSIDE the .app and ad-hoc-sign it as part of the same
+# bundle. Without this, the OS would prompt for permissions against a bare
+# "AudioCapture" identity that has no visible relationship to MeetingTranscriber.
+AUDIOCAPTURE_BIN_SRC="$REPO_ROOT/AudioCapture/.build/release/AudioCapture"
+if [[ ! -x "$AUDIOCAPTURE_BIN_SRC" ]]; then
+  echo "Building AudioCapture (release)..."
+  ( cd "$REPO_ROOT/AudioCapture" && swift build -c release )
+fi
+if [[ ! -x "$AUDIOCAPTURE_BIN_SRC" ]]; then
+  echo "Error: AudioCapture binary not found at $AUDIOCAPTURE_BIN_SRC" >&2
+  exit 1
+fi
+mkdir -p "$APP_BUNDLE/Contents/Resources"
+cp "$AUDIOCAPTURE_BIN_SRC" "$APP_BUNDLE/Contents/Resources/AudioCapture"
+
 # ---- 3. Write Info.plist ----
 echo "[3/4] Writing Info.plist (repo path: $REPO_ROOT)..."
 cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST

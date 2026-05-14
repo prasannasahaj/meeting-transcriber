@@ -214,6 +214,18 @@ final class RecordingController: ObservableObject {
         // We need PATH to include uv, ffmpeg etc. Pull from the user's login shell.
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = (env["PATH"] ?? "") + ":/opt/homebrew/bin:/usr/local/bin"
+
+        // Point run.sh at the AudioCapture binary that's bundled INSIDE this .app.
+        // macOS attributes Screen Recording + Microphone permission requests to
+        // the binary that calls into ScreenCaptureKit / AVAudioEngine. Using the
+        // bundled copy keeps that binary inside the parent .app's signed
+        // boundary, so permissions are granted to "MeetingTranscriber" instead
+        // of a free-standing "AudioCapture" entry in System Settings.
+        let bundledAudioCapture = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Resources/AudioCapture")
+        if FileManager.default.isExecutableFile(atPath: bundledAudioCapture.path) {
+            env["AUDIO_CAPTURE_BIN"] = bundledAudioCapture.path
+        }
         proc.environment = env
 
         let pipe = Pipe()

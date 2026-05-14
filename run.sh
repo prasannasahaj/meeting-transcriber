@@ -13,15 +13,29 @@ echo "Audio will be saved to: $TRANSCRIPT_DIR/audio.wav"
 echo "Press Ctrl+C to stop."
 echo ""
 
-# Build release if needed
-if [ ! -f "$SCRIPT_DIR/AudioCapture/.build/release/AudioCapture" ]; then
-    echo "Building AudioCapture (release)..."
-    (cd "$SCRIPT_DIR/AudioCapture" && swift build -c release 2>&1 | tail -1)
-    echo ""
+# Resolve AudioCapture binary path.
+# When launched from the .app, MeetingTranscriber.app/Contents/Resources/AudioCapture
+# is passed via $AUDIO_CAPTURE_BIN so macOS attributes Screen Recording + Mic
+# permissions to the parent .app's bundle id (rather than the bare AudioCapture
+# binary, which would otherwise show up as a separate entry in System Settings).
+if [ -z "${AUDIO_CAPTURE_BIN:-}" ]; then
+    AUDIO_CAPTURE_BIN="$SCRIPT_DIR/AudioCapture/.build/release/AudioCapture"
+fi
+
+# Build release if needed (CLI/dev case only — bundled .app already ships a built binary)
+if [ ! -f "$AUDIO_CAPTURE_BIN" ]; then
+    if [ "$AUDIO_CAPTURE_BIN" = "$SCRIPT_DIR/AudioCapture/.build/release/AudioCapture" ]; then
+        echo "Building AudioCapture (release)..."
+        (cd "$SCRIPT_DIR/AudioCapture" && swift build -c release 2>&1 | tail -1)
+        echo ""
+    else
+        echo "Error: AudioCapture binary not found at $AUDIO_CAPTURE_BIN" >&2
+        exit 1
+    fi
 fi
 
 # Run live transcription — allow non-zero exit from SIGINT
-"$SCRIPT_DIR/AudioCapture/.build/release/AudioCapture" --output stdout 2>/dev/null | \
+"$AUDIO_CAPTURE_BIN" --output stdout 2>/dev/null | \
     uv run --project "$SCRIPT_DIR/transcriber" python "$SCRIPT_DIR/transcriber/transcriber.py" \
         --output "$TRANSCRIPT_DIR/transcript.md" \
         --meeting-name "$MEETING_NAME" \
