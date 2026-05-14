@@ -76,6 +76,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     <string>Meeting Transcriber records your microphone to transcribe meetings locally on your Mac.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Meeting Transcriber captures system audio (the audio you hear) so it can transcribe both sides of a meeting.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Meeting Transcriber saves and reads meeting transcripts in ~/Documents/Transcripts.</string>
     <!-- Default location of the transcriber repo. The Swift app reads this
          to find run.sh + transcriber/. Override at runtime with the env var
          of the same name. -->

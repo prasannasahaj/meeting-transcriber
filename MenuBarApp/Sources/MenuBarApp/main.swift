@@ -185,6 +185,10 @@ final class RecordingController: ObservableObject {
 
     var defaultMeetingName: String {
         let df = DateFormatter()
+        // en_US_POSIX is required when hardcoding a format string — otherwise
+        // the user's locale (12-hour clock setting) can leak in and append
+        // "am"/"pm" to "HHmmss" outputs.
+        df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyyMMdd-HHmmss"
         return "meeting-\(df.string(from: Date()))"
     }
@@ -262,19 +266,27 @@ final class RecordingController: ObservableObject {
         guard state == .recording, let proc = process else { return }
         let rootPid = proc.processIdentifier
 
-        // /bin/bash on macOS doesn't reliably forward signals from a non-terminal
-        // parent to its pipeline children, so signalling only the bash PID leaves
-        // AudioCapture + python orphaned and bash blocked in `wait`. Walk the
-        // descendant tree and SIGINT every PID directly.
-        let pids = [rootPid] + descendantPIDs(of: rootPid)
-        for pid in pids {
-            kill(pid, SIGINT)
+        // Signal only AudioCapture (the live audio source). It exits, its stdout
+        // pipe closes, Python sees EOF, finishes its final flush, and run.sh
+        // proceeds naturally to cleanup_transcript + claude summary. Signalling
+        // every descendant would kill those post-processing steps too, leaving
+        // only the raw transcript on disk.
+        let allDescendants = descendantPIDs(of: rootPid)
+        let audioCapturePids = Self.pidsMatching(allDescendants) { name in
+            name.contains("AudioCapture")
+        }
+
+        if audioCapturePids.isEmpty {
+            // Fallback: signal the whole tree if we can't find AudioCapture.
+            for pid in [rootPid] + allDescendants { kill(pid, SIGINT) }
+        } else {
+            for pid in audioCapturePids { kill(pid, SIGINT) }
         }
         statusLine = "Stopping… (running cleanup + summary)"
 
-        // Safety net: if the pipeline hasn't exited within 30 s, force-kill it.
-        // 30 s leaves enough time for the post-meeting `claude -p` summary call.
-        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { [weak self] in
+        // Safety net: if the pipeline hasn't exited within 5 minutes, hard-kill.
+        // The summary step (claude -p) can take a while, so give it real time.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 300) { [weak self] in
             guard let self else { return }
             Task { @MainActor in
                 guard self.state == .recording, let p = self.process else { return }
@@ -283,6 +295,29 @@ final class RecordingController: ObservableObject {
                 self.statusLine = "Force-stopped after timeout."
             }
         }
+    }
+
+    /// Filter a list of PIDs to those whose process name matches a predicate.
+    private static func pidsMatching(_ pids: [pid_t], where match: (String) -> Bool) -> [pid_t] {
+        guard !pids.isEmpty else { return [] }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-o", "pid=,comm=", "-p", pids.map(String.init).joined(separator: ",")]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return [] }
+        p.waitUntilExit()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        guard let s = String(data: data, encoding: .utf8) else { return [] }
+        var result: [pid_t] = []
+        for line in s.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            guard parts.count == 2, let pid = pid_t(parts[0].trimmingCharacters(in: .whitespaces)) else { continue }
+            let name = String(parts[1])
+            if match(name) { result.append(pid) }
+        }
+        return result
     }
 
     /// Return every transitive descendant PID of `root` (parent first, then deeper).
