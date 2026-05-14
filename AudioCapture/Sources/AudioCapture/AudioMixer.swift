@@ -174,9 +174,14 @@ final class AudioMixer: @unchecked Sendable {
         case .micOnly:
             return mic
         case .mix:
+            // Scale each source by 0.5 before summing so two simultaneously
+            // loud sources can't exceed ±1.0 and trigger hard-clip distortion.
+            // This costs ~6 dB of headroom per source, but Whisper doesn't care
+            // about absolute level — only relative SNR — and the alternative
+            // (summing then clamping) produces audible crackle whenever both
+            // speakers are loud at the same time.
             return zip(system, mic).map { s, m in
-                let sum = s + m
-                return max(-1.0, min(1.0, sum))
+                (s + m) * 0.5
             }
         }
     }
