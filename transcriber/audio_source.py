@@ -25,6 +25,7 @@ binary — zero changes to the downstream VAD/Whisper pipeline.
 
 from __future__ import annotations
 
+import os
 import queue
 import sys
 import threading
@@ -36,10 +37,16 @@ SAMPLE_RATE = 16000
 BYTES_PER_SAMPLE = 4  # Float32
 
 
-# Device names we look for, in order of preference. The aggregate
-# device created by setup_audio.sh is named "Meeting Input"; users
-# can override at runtime via --device.
-DEFAULT_DEVICE_NAMES = ("Meeting Input", "BlackHole 2ch")
+# Input device names we look for, in order of preference. The aggregate
+# device created by setup_audio.sh is named "Meeting Input", but users
+# can override via $MEETING_INPUT_DEVICE or --device. We also try a few
+# common alternative names users tend to pick in Audio MIDI Setup.
+DEFAULT_DEVICE_NAMES = (
+    os.environ.get("MEETING_INPUT_DEVICE", ""),
+    "Meeting Input",
+    "Aggregate Device",       # Audio MIDI Setup's default name for a new aggregate
+    "BlackHole 2ch",          # last-resort fallback (system audio only, no mic)
+)
 
 
 class SoundDeviceSource:
@@ -206,8 +213,11 @@ class SoundDeviceSource:
                 + "\n".join(f"  {i}: {d['name']}" for i, d in matches)
             )
 
-        # 2. Auto-detect: try our preferred device names in order.
+        # 2. Auto-detect: try our preferred device names in order. We skip
+        # empty entries (from an unset env-var override).
         for preferred in DEFAULT_DEVICE_NAMES:
+            if not preferred:
+                continue
             for i, d in enumerate(all_devices):
                 if d["name"] == preferred and d["max_input_channels"] > 0:
                     return i, d

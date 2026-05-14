@@ -19,7 +19,11 @@
 
 set -uo pipefail
 
-CAPTURE_DEVICE="Speakers + BlackHole"
+# The multi-output device to switch to while recording. Override via
+# $MEETING_CAPTURE_OUTPUT if your Audio MIDI Setup uses a different name.
+# We also try common alternatives if the configured one doesn't exist.
+CAPTURE_DEVICE="${MEETING_CAPTURE_OUTPUT:-Speakers + BlackHole}"
+CAPTURE_DEVICE_FALLBACKS=("Speakers + BlackHole" "Headset + BH" "Headset + BlackHole" "Multi-Output Device")
 STATE_DIR="$HOME/.config/meeting-transcriber"
 STATE_FILE="$STATE_DIR/previous_output_device"
 
@@ -37,23 +41,46 @@ set_output() {
     SwitchAudioSource -t output -s "$1" >/dev/null
 }
 
+# Find the first existing capture device — env-var-configured one first,
+# then the well-known fallbacks. Echoes the name, or empty if none exist.
+resolve_capture_device() {
+    local available
+    available=$(SwitchAudioSource -a -t output 2>/dev/null)
+    local candidate
+    for candidate in "$CAPTURE_DEVICE" "${CAPTURE_DEVICE_FALLBACKS[@]}"; do
+        if echo "$available" | grep -Fxq "$candidate"; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 cmd="${1:-status}"
 
 case "$cmd" in
     on)
         mkdir -p "$STATE_DIR"
+        # Resolve the capture device against what's actually available.
+        target=$(resolve_capture_device || true)
+        if [ -z "$target" ]; then
+            echo "Error: no capture multi-output device found." >&2
+            echo "       Looked for: $CAPTURE_DEVICE${CAPTURE_DEVICE_FALLBACKS[*]/#/, }" >&2
+            echo "       Either create one in Audio MIDI Setup, or set" >&2
+            echo "       MEETING_CAPTURE_OUTPUT='Your Device Name' before running." >&2
+            exit 1
+        fi
         current=$(current_output)
-        if [ "$current" = "$CAPTURE_DEVICE" ]; then
-            echo "Already on $CAPTURE_DEVICE. Nothing to do."
+        if [ "$current" = "$target" ]; then
+            echo "Already on $target. Nothing to do."
             exit 0
         fi
         # Save the device we're about to override so 'off' can restore it.
         echo "$current" > "$STATE_FILE"
-        if set_output "$CAPTURE_DEVICE"; then
-            echo "Output: $current → $CAPTURE_DEVICE"
+        if set_output "$target"; then
+            echo "Output: $current → $target"
         else
-            echo "Error: failed to switch output to '$CAPTURE_DEVICE'." >&2
-            echo "       Run ./setup_audio.sh first to create it." >&2
+            echo "Error: failed to switch output to '$target'." >&2
             rm -f "$STATE_FILE"
             exit 1
         fi

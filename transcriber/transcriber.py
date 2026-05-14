@@ -408,7 +408,9 @@ def main():
         if chunk_index % METAL_CACHE_CLEAR_INTERVAL == 0:
             try:
                 import mlx.core as mx
-                mx.metal.clear_cache()
+                # mlx >= 0.21 renamed metal.clear_cache → clear_cache.
+                _clear = getattr(mx, "clear_cache", None) or mx.metal.clear_cache
+                _clear()
             except Exception:
                 pass
 
