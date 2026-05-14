@@ -93,6 +93,19 @@ On first run, macOS will prompt for these permissions. You can also grant them i
    - System Settings → Privacy & Security → Microphone
    - Will be prompted automatically on first run
 
+#### Stable signing (recommended — stops macOS re-prompting on every build)
+
+By default, `swift build` produces an ad-hoc-signed `AudioCapture` binary whose code signature changes on every rebuild. macOS treats that as a brand-new app each time and re-prompts for Screen Recording + Microphone, silently dropping all audio until you re-grant. To fix this once and forever:
+
+```bash
+# One-time: create a self-signed certificate in your login keychain
+./AudioCapture/setup_signing.sh
+```
+
+After that, `run.sh` automatically re-signs `AudioCapture` with the stable identity (`MeetingTranscriberDev`) before launching. macOS sees the same designated requirement across rebuilds, so permissions persist.
+
+You'll need to grant Screen Recording **once** to `ai.sahaj.AudioCapture` after the first signed build. Open System Settings → Privacy & Security → Screen Recording, enable it, and you're done.
+
 ## Quick Start
 
 ```bash

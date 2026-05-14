@@ -14,9 +14,27 @@ echo "Press Ctrl+C to stop."
 echo ""
 
 # Build release if needed
-if [ ! -f "$SCRIPT_DIR/AudioCapture/.build/release/AudioCapture" ]; then
+BUILT_BINARY="$SCRIPT_DIR/AudioCapture/.build/release/AudioCapture"
+NEEDS_SIGNING=false
+if [ ! -f "$BUILT_BINARY" ]; then
     echo "Building AudioCapture (release)..."
     (cd "$SCRIPT_DIR/AudioCapture" && swift build -c release 2>&1 | tail -1)
+    NEEDS_SIGNING=true
+    echo ""
+fi
+
+# Re-sign with stable identity so macOS doesn't re-prompt for Screen Recording
+# / Microphone on every build. Skip silently if the signing cert hasn't been
+# set up — falls back to ad-hoc behavior (re-prompts every rebuild).
+if security find-identity -v -p codesigning login.keychain 2>/dev/null | grep -q "MeetingTranscriberDev"; then
+    # Check if the current signature is from our stable identity; re-sign only
+    # if it's missing or different (cheap, idempotent).
+    CURRENT_SIG=$(codesign -dv "$BUILT_BINARY" 2>&1 | grep "Authority=" | head -1 || echo "")
+    if $NEEDS_SIGNING || ! echo "$CURRENT_SIG" | grep -q "MeetingTranscriberDev"; then
+        "$SCRIPT_DIR/AudioCapture/sign.sh" >/dev/null
+    fi
+elif [ "${MEETING_TRANSCRIBER_QUIET:-0}" != "1" ]; then
+    echo "Tip: run ./AudioCapture/setup_signing.sh once so macOS stops re-prompting on every build."
     echo ""
 fi
 
