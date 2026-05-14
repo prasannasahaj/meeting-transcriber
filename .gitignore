@@ -3,7 +3,6 @@ AudioCapture/.build/
 AudioCapture/.swiftpm/
 MenuBarApp/.build/
 MenuBarApp/.swiftpm/
-MenuBarApp/MeetingTranscriber.app/
 
 # Python
 transcriber/.venv/

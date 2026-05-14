@@ -11,7 +11,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_NAME="MeetingTranscriber"
-APP_BUNDLE="$SCRIPT_DIR/$APP_NAME.app"
+# Build the bundle inside .build/ so it lives next to other build artifacts and
+# Launch Services never confuses it with the installed copy in ~/Applications.
+APP_BUNDLE="$SCRIPT_DIR/.build/$APP_NAME.app"
 INSTALL=false
 
 for arg in "$@"; do
