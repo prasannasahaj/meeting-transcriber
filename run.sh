@@ -13,51 +13,15 @@ echo "Audio will be saved to: $TRANSCRIPT_DIR/audio.wav"
 echo "Press Ctrl+C to stop."
 echo ""
 
-# Build release if needed
-BUILT_BINARY="$SCRIPT_DIR/AudioCapture/.build/release/AudioCapture"
-NEEDS_SIGNING=false
-if [ ! -f "$BUILT_BINARY" ]; then
-    echo "Building AudioCapture (release)..."
-    (cd "$SCRIPT_DIR/AudioCapture" && swift build -c release 2>&1 | tail -1)
-    NEEDS_SIGNING=true
-    echo ""
-fi
-
-# Re-sign with stable identity so macOS doesn't re-prompt for Screen Recording
-# / Microphone on every build. Skip silently if the signing cert hasn't been
-# set up — falls back to ad-hoc behavior (re-prompts every rebuild).
-if security find-identity -v -p codesigning login.keychain 2>/dev/null | grep -q "MeetingTranscriberDev"; then
-    # Check if the current signature is from our stable identity; re-sign only
-    # if it's missing or different (cheap, idempotent).
-    CURRENT_SIG=$(codesign -dv "$BUILT_BINARY" 2>&1 | grep "Authority=" | head -1 || echo "")
-    if $NEEDS_SIGNING || ! echo "$CURRENT_SIG" | grep -q "MeetingTranscriberDev"; then
-        "$SCRIPT_DIR/AudioCapture/sign.sh" >/dev/null
-    fi
-elif [ "${MEETING_TRANSCRIBER_QUIET:-0}" != "1" ]; then
-    echo "Tip: run ./AudioCapture/setup_signing.sh once so macOS stops re-prompting on every build."
-    echo ""
-fi
-
-# Run live transcription — allow non-zero exit from SIGINT.
-# AudioCapture's stderr is critical for diagnosing TCC / permission issues
-# (which look like a silent 0-byte WAV otherwise). Capture it to a log file
-# inside the transcript directory so it's preserved alongside the audio.
-AUDIO_CAPTURE_LOG="$TRANSCRIPT_DIR/audiocapture.log"
-"$SCRIPT_DIR/AudioCapture/.build/release/AudioCapture" --output stdout 2>"$AUDIO_CAPTURE_LOG" | \
-    uv run --project "$SCRIPT_DIR/transcriber" python "$SCRIPT_DIR/transcriber/transcriber.py" \
-        --output "$TRANSCRIPT_DIR/transcript.md" \
-        --meeting-name "$MEETING_NAME" \
+# Run live transcription directly via Python.
+# sounddevice (PortAudio) reads from the BlackHole aggregate device
+# created by ./setup_audio.sh, so we no longer need a separate Swift
+# AudioCapture binary, ScreenCaptureKit, or any code signing dance.
+# Microphone permission is granted once to your terminal app and sticks.
+uv run --project "$SCRIPT_DIR/transcriber" python "$SCRIPT_DIR/transcriber/transcriber.py" \
+    --output "$TRANSCRIPT_DIR/transcript.md" \
+    --meeting-name "$MEETING_NAME" \
     || true
-
-# If the audio file is suspiciously small, surface the AudioCapture log so
-# the user sees the real error.
-if [ -f "$TRANSCRIPT_DIR/audio.wav" ] && [ "$(stat -f%z "$TRANSCRIPT_DIR/audio.wav")" -lt 1000 ] && [ -s "$AUDIO_CAPTURE_LOG" ]; then
-    echo ""
-    echo "WARNING: audio.wav is empty. AudioCapture stderr was:"
-    echo "------"
-    cat "$AUDIO_CAPTURE_LOG"
-    echo "------"
-fi
 
 # Lightweight cleanup: merge fragmented lines, group by speaker turns (no models loaded)
 LIVE_TRANSCRIPT="$TRANSCRIPT_DIR/transcript.md"

@@ -1,7 +1,3 @@
-# Swift build artifacts
-AudioCapture/.build/
-AudioCapture/.swiftpm/
-
 # Python
 transcriber/.venv/
 __pycache__/

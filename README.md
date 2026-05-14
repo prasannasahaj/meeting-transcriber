@@ -4,119 +4,80 @@ A local, privacy-first meeting transcription tool for macOS. Captures system aud
 
 ## Features
 
-- **Live transcription** — real-time speech-to-text displayed in your terminal as the meeting happens
-- **Speaker diarization** (opt-in via `--diarize`) — identifies up to 4 speakers with color-coded labels, stabilized across chunks. Off by default to keep CPU/GPU load light.
-- **System audio + mic capture** — records both sides of the conversation (what you hear and what you say) using ScreenCaptureKit and AVAudioEngine
-- **Sentence-level output** — each sentence appears on its own line with a precise timestamp
-- **Smart transcript cleanup** — automatically merges fragmented lines into readable speaker-turn paragraphs (instant, no models)
+- **Live transcription** — real-time speech-to-text in your terminal as the meeting happens
+- **Speaker diarization** (opt-in via `--diarize`) — identifies up to 4 speakers, off by default to keep CPU/GPU load light
+- **System audio + mic capture** — records both sides of the conversation (what you hear and what you say) via BlackHole virtual audio loopback
+- **Smart transcript cleanup** — merges fragmented lines into readable speaker-turn paragraphs
 - **Auto-summary** — generates meeting summary with action items using Claude Code
-- **Whisper prompt conditioning** — feeds previous context to Whisper for better continuity and accuracy
-- **Hallucination filtering** — detects and filters Whisper artifacts using pattern matching, repetition detection, and built-in thresholds
-- **Audio recording** — saves the full meeting audio as a WAV file for reference
-- **Markdown transcripts** — outputs clean, readable markdown files with timestamps and speaker labels
-- **100% local** — all processing happens on-device using Apple Silicon GPU acceleration. No data leaves your machine.
+- **Hallucination filtering** + speech-bounded chunking via Silero VAD
+- **100% local** — all processing happens on-device on Apple Silicon GPU. No data leaves your machine.
 
 ## How It Works
 
 ```
-┌──────────────────────────────────────────────┐
-│              Swift CLI (AudioCapture)         │
-│  ScreenCaptureKit (system audio)             │
-│  + AVAudioEngine (mic)                       │
-│  → Mixed PCM Float32 16kHz mono → stdout     │
-└─────────────────────┬────────────────────────┘
-                      │ raw audio pipe
-                      ▼
-┌──────────────────────────────────────────────┐
-│            Python Pipeline (transcriber)      │
-│                                              │
-│  Audio Buffer → webrtcvad → mlx-whisper (ASR)│
-│    (20s chunks)    → Sortformer (speakers)   │
-│                    → Prompt conditioning      │
-│                    → Speaker consistency      │
-│                    → Hallucination filtering  │
-│                    → Live terminal display    │
-│                    → Markdown transcript      │
-│                    → WAV file recording       │
-└─────────────────────┬────────────────────────┘
-                      │ on Ctrl+C
-                      ▼
-┌──────────────────────────────────────────────┐
-│   Cleanup + Summary (text only, instant)     │
-│                                              │
-│  Merge speaker turns, filter hallucinations  │
-│  → claude -p for meeting summary             │
-└──────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────┐
+│  CoreAudio aggregate device  "Meeting Input"          │
+│    ch 0: your mic                                     │
+│    ch 1: BlackHole 2ch  ◀──── system audio from a     │
+│                                Multi-Output Device    │
+│                                                       │
+│  (You set both up once via ./setup_audio.sh —         │
+│   no Swift, no Screen Recording permission, no        │
+│   code signing.)                                      │
+└──────────────────────┬───────────────────────────────┘
+                       │ sounddevice (PortAudio)
+                       ▼
+┌──────────────────────────────────────────────────────┐
+│            Python Pipeline (transcriber)              │
+│                                                       │
+│  audio_source → Silero VAD (speech-bounded chunks)    │
+│              → mlx-whisper (ASR)                      │
+│              → Sortformer diarisation (opt-in)        │
+│              → Hallucination filtering                │
+│              → Live terminal display                  │
+│              → Markdown transcript                    │
+│              → WAV file recording                     │
+└──────────────────────┬───────────────────────────────┘
+                       │ on Ctrl+C
+                       ▼
+┌──────────────────────────────────────────────────────┐
+│   Cleanup + Summary (text only, instant)              │
+│   merge speaker turns → claude -p for meeting summary │
+└──────────────────────────────────────────────────────┘
 ```
 
 ## Prerequisites
 
 ### Hardware
-
 - **Mac with Apple Silicon** (M1, M2, M3, M4 — any variant)
-- **16GB RAM** recommended (8GB may work with the smaller model)
+- **16 GB RAM** recommended (8 GB works with the small-en model)
 
 ### Software
-
-Install these before running:
-
-1. **Xcode Command Line Tools** (for Swift compilation)
-   ```bash
-   xcode-select --install
-   ```
-
-2. **Homebrew** (if not already installed)
-   ```bash
-   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-   ```
-
-3. **uv** (Python package manager)
-   ```bash
-   brew install uv
-   ```
-
-4. **ffmpeg** (required by mlx-whisper)
-   ```bash
-   brew install ffmpeg
-   ```
+1. **Homebrew** — https://brew.sh
+2. **uv** — `brew install uv`
+3. **ffmpeg** — `brew install ffmpeg`
+4. **BlackHole 2ch** — installed by `setup_audio.sh` below
 
 ### macOS Permissions
 
-On first run, macOS will prompt for these permissions. You can also grant them in advance:
-
-1. **Screen Recording** — required for system audio capture
-   - System Settings → Privacy & Security → Screen Recording
-   - Add your terminal app (Terminal, iTerm2, Warp, etc.)
-   - **Restart your terminal after granting**
-
-2. **Microphone** — required for mic capture
-   - System Settings → Privacy & Security → Microphone
-   - Will be prompted automatically on first run
-
-#### Stable signing (recommended — stops macOS re-prompting on every build)
-
-By default, `swift build` produces an ad-hoc-signed `AudioCapture` binary whose code signature changes on every rebuild. macOS treats that as a brand-new app each time and re-prompts for Screen Recording + Microphone, silently dropping all audio until you re-grant. To fix this once and forever:
-
-```bash
-# One-time: create a self-signed certificate in your login keychain
-./AudioCapture/setup_signing.sh
-```
-
-After that, `run.sh` automatically re-signs `AudioCapture` with the stable identity (`MeetingTranscriberDev`) before launching. macOS sees the same designated requirement across rebuilds, so permissions persist.
-
-You'll need to grant Screen Recording **once** to `ai.sahaj.AudioCapture` after the first signed build. Open System Settings → Privacy & Security → Screen Recording, enable it, and you're done.
+Just one: **Microphone** access for your terminal app (Terminal, iTerm, Warp…). You probably already have it; if not, macOS will prompt on first run. **No Screen Recording permission needed** — we don't use ScreenCaptureKit.
 
 ## Quick Start
 
 ```bash
-# Clone the repo
+# 1. Clone the repo
 git clone <repo-url>
-cd meeting-assistant
+cd meeting-transcriber
 
-# Build the Swift audio capture CLI (first time only)
-cd AudioCapture && swift build -c release && cd ..
+# 2. One-time audio setup (installs BlackHole, walks you through
+#    creating the aggregate + multi-output devices in Audio MIDI Setup)
+./setup_audio.sh
 
-# Run a meeting transcription
+# 3. Before a meeting: System Settings → Sound → Output →
+#    "Speakers + BlackHole" (so meeting audio is routed to BlackHole AND
+#    your speakers)
+
+# 4. Record
 ./run.sh my-meeting
 ```
 
@@ -173,18 +134,21 @@ Use `transcript_clean.md` as your primary reference — it has merged speaker tu
 
 **Run the transcriber directly (without run.sh):**
 ```bash
-# Pipe audio capture to transcriber
-./AudioCapture/.build/release/AudioCapture --output stdout 2>/dev/null | \
-  uv run --project transcriber python transcriber/transcriber.py \
-    --output /path/to/transcript.md \
-    --meeting-name "My Meeting"
+uv run --project transcriber python transcriber/transcriber.py \
+  --output /path/to/transcript.md \
+  --meeting-name "My Meeting"
 ```
 
-**Re-run transcript cleanup:**
+**List available audio input devices:**
 ```bash
-uv run --project transcriber python transcriber/cleanup_transcript.py \
-  --input ~/Documents/Transcripts/my-meeting/transcript.md \
-  --output ~/Documents/Transcripts/my-meeting/transcript_clean.md
+uv run --project transcriber python transcriber/transcriber.py --list-devices
+```
+
+**Use a specific input device** (defaults to the `Meeting Input` aggregate device):
+```bash
+uv run --project transcriber python transcriber/transcriber.py \
+  --device "MacBook Pro Microphone" \
+  --output transcript.md
 ```
 
 **Transcribe a pre-recorded WAV file (no live capture):**
@@ -196,53 +160,33 @@ uv run --project transcriber python transcriber/transcriber.py \
 
 **Enable speaker diarization (off by default to reduce CPU/GPU load):**
 ```bash
-./AudioCapture/.build/release/AudioCapture --output stdout 2>/dev/null | \
-  uv run --project transcriber python transcriber/transcriber.py \
-    --diarize --output transcript.md
+uv run --project transcriber python transcriber/transcriber.py \
+  --diarize --output transcript.md
 ```
 
-**Don't save audio (saves disk space):**
+**Re-run transcript cleanup:**
 ```bash
-./AudioCapture/.build/release/AudioCapture --output stdout 2>/dev/null | \
-  uv run --project transcriber python transcriber/transcriber.py \
-    --no-save-audio --output transcript.md
-```
-
-**List available microphone devices:**
-```bash
-./AudioCapture/.build/release/AudioCapture --list-devices
-```
-
-**Select a specific microphone:**
-```bash
-./AudioCapture/.build/release/AudioCapture --mic-device "MacBook Pro Microphone" --output stdout
+uv run --project transcriber python transcriber/cleanup_transcript.py \
+  --input ~/Documents/Transcripts/my-meeting/transcript.md \
+  --output ~/Documents/Transcripts/my-meeting/transcript_clean.md
 ```
 
 ## CLI Reference
 
-### AudioCapture (Swift)
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--output <mode>` | `stdout` | Output mode: `stdout` or `pipe` |
-| `--sample-rate <hz>` | `16000` | Audio sample rate |
-| `--list-devices` | — | List available input devices |
-| `--mic-device <name>` | system default | Select microphone by name |
-| `--help` | — | Show help |
-
-### transcriber.py (Python)
+### transcriber.py
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--output <path>` | none | Transcript output file (.md) |
 | `--meeting-name <name>` | "Meeting" | Meeting name for header |
-| `--input-file <path>` | stdin | Read WAV file instead of stdin |
-| `--model <id>` | `mlx-community/distil-whisper-medium.en` | Whisper model (use `distil-whisper-large-v3` for higher accuracy on 16GB+ machines) |
-| `--energy-threshold <f>` | `0.01` | VAD sensitivity (lower = more sensitive) |
-| `--diarize` | — | Enable speaker identification (off by default; adds ~200MB model + extra GPU load) |
-| `--no-save-audio` | — | Don't save audio WAV file |
+| `--device <name\|idx>` | auto-detect "Meeting Input" | Audio input device |
+| `--list-devices` | — | List input devices and exit |
+| `--input-file <wav>` | — | Read a WAV file instead of capturing live audio |
+| `--model <id>` | `mlx-community/distil-whisper-medium.en` | Whisper model (use `distil-whisper-large-v3` for higher accuracy on 16GB+ machines, `distil-whisper-small.en` for less memory) |
+| `--diarize` | off | Enable speaker identification (adds ~200MB model + extra GPU load) |
+| `--no-save-audio` | — | Don't save audio.wav |
 
-### cleanup_transcript.py (Python)
+### cleanup_transcript.py
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -263,25 +207,21 @@ Both models run locally on Apple Silicon GPU via [MLX](https://github.com/ml-exp
 ## Project Structure
 
 ```
-meeting-assistant/
-├── AudioCapture/                    # Swift CLI for audio capture
-│   ├── Package.swift                # Swift package config
-│   └── Sources/AudioCapture/
-│       ├── main.swift               # Entry point, signal handling
-│       ├── SystemAudioCapture.swift  # ScreenCaptureKit system audio
-│       ├── MicCapture.swift          # AVAudioEngine mic input
-│       ├── AudioMixer.swift          # Dual-buffer mixing + output
-│       └── CLIArguments.swift        # CLI argument parsing
+meeting-transcriber/
 ├── transcriber/                     # Python transcription pipeline
 │   ├── pyproject.toml               # Python dependencies (uv)
 │   ├── transcriber.py               # Main live pipeline
+│   ├── audio_source.py              # sounddevice (PortAudio) capture
+│   ├── audio_reader.py              # Threaded audio buffer + Silero VAD driver
+│   ├── silero_vad.py                # Speech-bounded chunking
 │   ├── cleanup_transcript.py        # Lightweight text cleanup (no models)
-│   ├── audio_reader.py              # Threaded audio buffer
-│   ├── diarizer.py                  # Sortformer speaker diarization
+│   ├── diarizer.py                  # Sortformer speaker diarization (opt-in)
 │   ├── display.py                   # Terminal + markdown output
-│   ├── vad.py                       # Voice activity detection (webrtcvad)
 │   ├── config.py                    # Configuration constants
+│   ├── post_process.py              # Offline re-transcription (optional)
+│   ├── models/silero_vad.onnx       # Bundled Silero VAD weights (~2 MB)
 │   └── summary_prompt.md            # LLM summary prompt template
+├── setup_audio.sh                   # One-time BlackHole + aggregate device setup
 └── run.sh                           # One-command runner
 ```
 
@@ -290,25 +230,24 @@ meeting-assistant/
 - **Speaker limit** — Sortformer supports up to 4 simultaneous speakers
 - **English only** — configured for English transcription (change `language` parameter for others)
 - **Apple Silicon required** — MLX models only run on Apple Silicon Macs
-- **macOS 13+** — ScreenCaptureKit requires macOS Ventura or later
-- **Memory** — uses ~4-6 GB RAM during live transcription (Whisper + Sortformer + audio buffers)
+- **macOS 13+** — required for sounddevice + recent CoreAudio
+- **Memory** — ~2-4 GB RAM during live transcription (Whisper + audio buffers)
 
 ## Troubleshooting
 
-**"Screen Recording permission denied"**
-- Grant permission in System Settings → Privacy & Security → Screen Recording
-- Add your terminal app and **restart it** (not just the tab — quit and reopen)
+**"No suitable audio input device found" / "Meeting Input not found"**
+- Run `./setup_audio.sh` to install BlackHole and walk through the Audio MIDI Setup steps.
+- Make sure you rebooted after installing BlackHole.
+- Use `--list-devices` to confirm what your Mac can see.
+
+**Transcript only has my voice, not the other meeting participants**
+- System audio isn't being routed through BlackHole. In System Settings → Sound → Output, select **"Speakers + BlackHole"** before joining the meeting.
 
 **"No module named 'mlx_audio.vad'"**
 - The diarization module requires the git version of mlx-audio. Run: `cd transcriber && uv sync`
 
 **"[Errno 2] No such file or directory: 'ffmpeg'"**
 - Install ffmpeg: `brew install ffmpeg`
-
-**No audio captured / silent transcript**
-- Check that your terminal has both Screen Recording and Microphone permissions
-- Try `./AudioCapture/.build/release/AudioCapture --list-devices` to verify audio devices
-- Test with: `./AudioCapture/.build/release/AudioCapture --output stdout 2>/dev/null | head -c 64000 > test.pcm`
 
 **High memory usage**
 - The transcriber monitors memory and warns above 12 GB

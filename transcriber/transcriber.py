@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Live meeting transcription pipeline using mlx-whisper with speaker diarization.
 
-Reads raw PCM Float32 audio from stdin (piped from Swift AudioCapture CLI),
-runs it through Silero VAD to extract speech-bounded chunks (variable
-length, typically 3-20s, ending on natural silence), transcribes each
-chunk with mlx-whisper, identifies speakers using Sortformer diarization
-(opt-in), and outputs timestamped speaker-labeled text to terminal and
-a markdown file.
+Captures audio from a CoreAudio input device via sounddevice/PortAudio
+(see audio_source.py), runs it through Silero VAD to extract
+speech-bounded chunks (variable length, typically 3-20s, ending on
+natural silence), transcribes each chunk with mlx-whisper, optionally
+identifies speakers using Sortformer diarization (--diarize), and
+outputs timestamped speaker-labeled text to terminal and a markdown
+file.
 """
 
 import argparse
@@ -53,6 +54,10 @@ def parse_args():
     parser.add_argument("--diarize", action="store_true", help="Enable speaker diarization (loads ~200MB model, extra GPU load)")
     parser.add_argument("--no-diarize", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-save-audio", action="store_true", help="Don't save raw audio for post-processing")
+    parser.add_argument("--device", type=str, default=None,
+                        help="Audio input device (name substring or index). Default: auto-detect 'Meeting Input' aggregate device.")
+    parser.add_argument("--list-devices", action="store_true",
+                        help="List available audio input devices and exit.")
     return parser.parse_args()
 
 
@@ -247,6 +252,12 @@ def check_memory():
 
 def main():
     args = parse_args()
+
+    if args.list_devices:
+        from audio_source import SoundDeviceSource
+        print(SoundDeviceSource.list_devices_text())
+        return
+
     shutdown_event = threading.Event()
     force_exit = False
 
@@ -263,11 +274,23 @@ def main():
     # Set up display
     display = Display(output_path=args.output, meeting_name=args.meeting_name)
 
-    # Set up audio input
+    # Set up audio input.
+    # - --input-file <wav>: offline testing path (reads the WAV directly).
+    # - Otherwise: live capture via sounddevice from BlackHole aggregate device.
     input_file = None
+    live_source = None
     if args.input_file:
         display.status(f"Reading from file: {args.input_file}")
         input_file = load_wav_as_pcm(args.input_file)
+    else:
+        from audio_source import SoundDeviceSource
+        try:
+            live_source = SoundDeviceSource(device=args.device)
+            live_source.start()
+        except RuntimeError as e:
+            print(f"\nError: {e}\n", file=sys.stderr)
+            sys.exit(1)
+        input_file = live_source  # file-like .read(n) interface
 
     # Determine audio save path (alongside transcript)
     audio_save_path = None
@@ -395,6 +418,8 @@ def main():
     display.status("Done.")
     display.close()
     audio_buffer.close()
+    if live_source is not None:
+        live_source.stop()
 
     # Print summary info
     if args.output:
