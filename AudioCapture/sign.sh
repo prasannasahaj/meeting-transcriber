@@ -21,28 +21,25 @@ if ! security find-identity -v -p codesigning login.keychain 2>/dev/null | grep 
   exit 1
 fi
 
-# Sign with entitlements that grant the binary access to mic + screen capture
-# under TCC. Without entitlements, ScreenCaptureKit will still ask, but the
-# permission will stick to (CDHash, designated requirement) instead of just
-# CDHash — meaning even an identical rebuild keeps the same authorization.
-ENTITLEMENTS="$SCRIPT_DIR/.build/audiocapture.entitlements"
-cat > "$ENTITLEMENTS" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>com.apple.security.device.audio-input</key>
-    <true/>
-    <key>com.apple.security.device.microphone</key>
-    <true/>
-</dict>
-</plist>
-EOF
+# Sign with a stable identifier and our self-signed cert. We deliberately
+# DON'T use --options runtime (Hardened Runtime) here: it requires
+# notarisation + specific entitlements to permit mic / ScreenCaptureKit
+# access, which we can't satisfy with a self-signed identity. For a
+# local-only dev tool, plain signed (non-hardened) is the correct mode.
+#
+# We also don't pass entitlements at all. The
+# com.apple.security.device.audio-input entitlement is only meaningful
+# for sandboxed (App Store) apps; for non-sandboxed signed binaries it's
+# a no-op and was contributing to the "0 bytes captured" failure.
+#
+# The key property TCC needs is a stable designated requirement, which
+# this signature provides: (identifier "ai.sahaj.AudioCapture" AND
+# certificate-anchor = the persistent cert in your keychain). Every
+# future rebuild signed with the same cert produces the same DR, so
+# permissions stick across builds.
 
 codesign --force --sign "$CERT_NAME" \
   --identifier "ai.sahaj.AudioCapture" \
-  --entitlements "$ENTITLEMENTS" \
-  --options runtime \
   "$BINARY"
 
 echo "✓ Signed $BINARY with identity '$CERT_NAME'."
