@@ -22,10 +22,12 @@ echo ""
 # after Ctrl+C.
 
 # Flip Sound Output to "Speakers + BlackHole" so system audio routes
-# into BlackHole, then restore the user's previous output device when
-# this script exits (even on Ctrl+C).
+# into BlackHole. A trap also tries to restore on EXIT/INT/TERM in case
+# the script dies before Phase 1 finishes naturally.
+TOGGLED_OUTPUT=false
 if [ -x "$SCRIPT_DIR/record-mode.sh" ] && command -v SwitchAudioSource >/dev/null 2>&1; then
     if "$SCRIPT_DIR/record-mode.sh" on; then
+        TOGGLED_OUTPUT=true
         trap '"$SCRIPT_DIR/record-mode.sh" off >/dev/null 2>&1 || true' EXIT INT TERM
     fi
 fi
@@ -33,6 +35,17 @@ fi
 uv run --project "$SCRIPT_DIR/transcriber" python "$SCRIPT_DIR/transcriber/recorder.py" \
     --output "$AUDIO_FILE" \
     || true
+
+# Recorder is done — restore Sound Output IMMEDIATELY rather than wait
+# for the whole script to finish. Without this, Sound Output stays on
+# "Speakers + BlackHole" during the (potentially multi-minute) Phase 2
+# transcribe, which keeps the macOS mic indicator on and routes system
+# audio through BlackHole longer than necessary.
+if [ "$TOGGLED_OUTPUT" = true ]; then
+    "$SCRIPT_DIR/record-mode.sh" off >/dev/null 2>&1 || true
+    # Trap already cleaned up; clear it so EXIT doesn't re-run.
+    trap - EXIT INT TERM
+fi
 
 echo ""
 
