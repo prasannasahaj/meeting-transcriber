@@ -38,12 +38,26 @@ elif [ "${MEETING_TRANSCRIBER_QUIET:-0}" != "1" ]; then
     echo ""
 fi
 
-# Run live transcription — allow non-zero exit from SIGINT
-"$SCRIPT_DIR/AudioCapture/.build/release/AudioCapture" --output stdout 2>/dev/null | \
+# Run live transcription — allow non-zero exit from SIGINT.
+# AudioCapture's stderr is critical for diagnosing TCC / permission issues
+# (which look like a silent 0-byte WAV otherwise). Capture it to a log file
+# inside the transcript directory so it's preserved alongside the audio.
+AUDIO_CAPTURE_LOG="$TRANSCRIPT_DIR/audiocapture.log"
+"$SCRIPT_DIR/AudioCapture/.build/release/AudioCapture" --output stdout 2>"$AUDIO_CAPTURE_LOG" | \
     uv run --project "$SCRIPT_DIR/transcriber" python "$SCRIPT_DIR/transcriber/transcriber.py" \
         --output "$TRANSCRIPT_DIR/transcript.md" \
         --meeting-name "$MEETING_NAME" \
     || true
+
+# If the audio file is suspiciously small, surface the AudioCapture log so
+# the user sees the real error.
+if [ -f "$TRANSCRIPT_DIR/audio.wav" ] && [ "$(stat -f%z "$TRANSCRIPT_DIR/audio.wav")" -lt 1000 ] && [ -s "$AUDIO_CAPTURE_LOG" ]; then
+    echo ""
+    echo "WARNING: audio.wav is empty. AudioCapture stderr was:"
+    echo "------"
+    cat "$AUDIO_CAPTURE_LOG"
+    echo "------"
+fi
 
 # Lightweight cleanup: merge fragmented lines, group by speaker turns (no models loaded)
 LIVE_TRANSCRIPT="$TRANSCRIPT_DIR/transcript.md"
