@@ -111,7 +111,28 @@ That's it. The first run will download the AI models (~1.5GB for Whisper, ~200MB
 
 ## Usage
 
-### Basic Usage
+### Menu Bar App (recommended)
+
+For one-click start/stop without a terminal, build the menu-bar app:
+
+```bash
+# Build (first time only)
+cd MenuBarApp && swift build -c release && cd ..
+
+# Launch — adds a mic icon to your menu bar
+./MenuBarApp/.build/release/MeetingTranscriber &
+```
+
+You'll see a microphone icon in the top-right menu bar. Click it for:
+- **Meeting name** — text field (defaults to `meeting-YYYYMMDD-HHMMSS`)
+- **Start recording** — kicks off the same pipeline as `./run.sh`
+- **Live elapsed time** — shown in the menu bar while recording
+- **Stop and save** — graceful shutdown, runs cleanup + summary
+- **Recent transcripts** — last 5 transcripts; click to open in your default markdown viewer
+
+The menu-bar app launches `run.sh` under the hood, so `uv`, `ffmpeg`, and the AudioCapture binary still need to be installed (see Prerequisites). Permissions (Screen Recording, Microphone) are granted to the menu-bar app the first time you record. To launch on login, drag the binary into **System Settings → General → Login Items**.
+
+### CLI (basic usage)
 
 ```bash
 # Start transcribing (creates timestamped name automatically)
@@ -259,6 +280,9 @@ meeting-assistant/
 │       ├── MicCapture.swift          # AVAudioEngine mic input
 │       ├── AudioMixer.swift          # Dual-buffer mixing + output
 │       └── CLIArguments.swift        # CLI argument parsing
+├── MenuBarApp/                      # SwiftUI menu-bar app (one-click start/stop)
+│   ├── Package.swift
+│   └── Sources/MenuBarApp/main.swift
 ├── transcriber/                     # Python transcription pipeline
 │   ├── pyproject.toml               # Python dependencies (uv)
 │   ├── transcriber.py               # Main live pipeline

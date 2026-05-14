@@ -1,6 +1,8 @@
 # Swift build artifacts
 AudioCapture/.build/
 AudioCapture/.swiftpm/
+MenuBarApp/.build/
+MenuBarApp/.swiftpm/
 
 # Python
 transcriber/.venv/
